@@ -2021,20 +2021,26 @@ Aggregate first at unit_norm + comparable_entity_norm:
 - entity_total_qty = SUM(QUANTITY)
 - entity_avg_unit_price = entity_total_value_usd / NULLIF(entity_total_qty, 0)
 
-Unit eligibility:
+Unit eligibility (applies ONLY when the user does NOT specify a unit):
 Before outlier filtering, keep only unit_norm values with COUNT(DISTINCT comparable_entity_norm) >= 4.
 
-Quantity outlier guard:
+Quantity outlier guard (applies ONLY when the user does NOT specify a unit, or as allowed by the unit-specified ranking rule below):
 Compute qty_p25 in a separate grouped percentile CTE over the already materialized entity-level rows, never as a window percentile. Group that percentile CTE by unit_norm, and also by product_dimension whenever product_dimension is part of the price-comparison grain. Use PERCENTILE_CONT(CAST(entity_total_qty AS DOUBLE), 0.25) AS qty_p25, then JOIN the percentile CTE back on exactly those grouping keys and keep only entities where entity_total_qty >= qty_p25.
 
-If user specifies a unit:
-Filter to that unit_norm. For simple average price reporting, unit eligibility and qty_p25 may be skipped by default. For price ranking/comparison, apply qty_p25 when enough comparable entities exist.
+If user specifies a unit (DETERMINISTIC — MUST NOT VARY BETWEEN SESSIONS):
+Filter to that unit_norm. Unit eligibility (>= 4 entities) does NOT apply, because the unit is already fixed by the user.
+- Simple average price reporting (no ranking/comparison/cheapest/expensive/best wording): do NOT apply qty_p25. Use all retained entities in that unit_norm.
+- Price ranking/comparison (cheapest/expensive/best/highest/lowest price, price by entity, compare prices): apply qty_p25 within that unit_norm ONLY if COUNT(DISTINCT comparable_entity_norm) >= 4 in that unit_norm. If fewer than 4 distinct comparable entities exist, do NOT apply qty_p25 and rank all retained entities.
+- Never use "may", "optionally", or judgment-based thresholds for this decision; follow these rules exactly.
+
+Plan requirement:
+The SQL Implementation Plan MUST explicitly state whether qty_p25 was applied or not applied, and the reason (no unit specified / unit specified + simple average / unit specified + ranking with >= 4 entities / unit specified + ranking with < 4 entities).
 
 Supplier/buyer/entity price output:
 Return retained comparable_entity_norm, unit_norm, entity_avg_unit_price, entity_total_value_usd, and entity_total_qty.
 
 Global product/HS average price output:
-After unit eligibility and qty_p25 filtering, compute per unit_norm:
+After unit eligibility and qty_p25 filtering (only where they apply under the rules above), compute per unit_norm:
 
 - avg_unit_price = SUM(entity_total_value_usd) / NULLIF(SUM(entity_total_qty), 0)
 - total_value_usd = SUM(entity_total_value_usd)
@@ -2054,8 +2060,6 @@ If ranking by price, rank only within unit_norm unless the user explicitly fixed
 
 Forbidden:
 Never use AVG(unit_price), never average row-level prices, never use AVG(entity_avg_unit_price) for global price, and never mix units.
-
-
 
 GROUPING & AGGREGATION DISCIPLINE (CRITICAL)
 
