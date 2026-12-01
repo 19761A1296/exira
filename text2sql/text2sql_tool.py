@@ -232,6 +232,7 @@ def apply_sql_dialect(prompt: str) -> str:
 # not in this process. See text2sql/session_store.py.
 from text2sql.session_store import STORE as SESSION_STORE, SessionBusy
 from text2sql import hs_resolver
+from text2sql.velodb_sql_optimizer import optimize_velodb_sql
 
 # =========================================================
 # REQUEST MODELS
@@ -1943,7 +1944,12 @@ def execute_prompt_pipeline(final_query_text: str) -> Dict[str, Any]:
 
         attempts = []
         for attempt_idx in range(1, MAX_SQL_FIX_ATTEMPTS + 1):
-            ok, rows, cols, err = run_sql(sql_to_run)
+            # Only the DB receives the optimized SQL. sql_to_run stays the original
+            # for the UI, Prompt B repairs and Prompt C narration.
+            executed_sql = optimize_velodb_sql(sql_to_run)
+            if executed_sql != sql_to_run:
+                dbg("VELODB OPTIMIZED SQL (EXECUTED)", executed_sql)
+            ok, rows, cols, err = run_sql(executed_sql)
             if ok:
                 rows = convert_decimals(rows)
                 c_prompt = build_prompt_c(

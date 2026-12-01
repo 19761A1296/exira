@@ -80,6 +80,7 @@ import pymysql
 import requests
 from dotenv import load_dotenv
 
+from thinking_layer.text2sql_thinking.velodb_sql_optimizer import optimize_velodb_sql
 from thinking_layer.text2sql_thinking.text2sql_thinking_prompts.text2sql_thinking_prompts_all import (
     NORMALIZE_PROMPT_THINKING_TEMPLATE,
     PROMPT_A_SKELETON_BIBLE_THINKING,
@@ -985,7 +986,12 @@ def run(question: str) -> Dict[str, Any]:
                         error="Prompt A did not produce SQL")
 
         for attempt_idx in range(1, MAX_SQL_FIX_ATTEMPTS + 1):
-            ok, rows, cols, err = run_sql(sql_to_run)
+            # Only the DB receives the optimized SQL. sql_to_run stays the original
+            # for the UI, Prompt B repairs and Prompt C narration.
+            executed_sql = optimize_velodb_sql(sql_to_run)
+            if executed_sql != sql_to_run:
+                dbg("VELODB OPTIMIZED SQL (EXECUTED)", executed_sql)
+            ok, rows, cols, err = run_sql(executed_sql)
             if ok:
                 rows = convert_decimals(rows)
                 # dbg("ROW COUNT", f"{len(rows)} rows, cols = {cols}")
