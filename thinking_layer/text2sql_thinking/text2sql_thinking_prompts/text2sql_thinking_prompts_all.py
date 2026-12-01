@@ -272,6 +272,7 @@ Validated production compatibility rules for this target:
 - FULL OUTER JOIN and the required window functions (LAG, ROW_NUMBER, SUM OVER) are supported.
 - COUNT_IF is NOT available. Use SUM(CASE WHEN <condition> THEN 1 ELSE 0 END).
 - String concatenation: use CONCAT(...). Do NOT rely on ||.
+- LIKE patterns: write the pattern as one plain literal, e.g. col LIKE '%TEXT%' or hs_code LIKE '50%'. Do NOT build LIKE patterns with CONCAT(...).
 - String aggregation: use GROUP_CONCAT when string aggregation is genuinely required; for deterministic deduplication, deduplicate in a prior CTE/subquery before GROUP_CONCAT.
 - Product fuzzy spelling support: NGRAM_SEARCH(text, pattern, 2), ARRAY_COUNT, SPLIT_BY_STRING, CHAR_LENGTH and ABS are available. PRODUCT_DESCRIPTION_NORM is the ONLY product-description column allowed for thinking Text2SQL. It is already uppercase, whitespace-clean, and special-character-normalized in storage. Use exact LIKE on product_description_norm plus NGRAM_SEARCH over tokens produced directly by SPLIT_BY_STRING(product_description_norm, ' '), threshold 0.80, token-length difference <= 2. Never wrap product_description_norm in UPPER, LOWER, TRIM, REGEXP_REPLACE, or other normalization functions. Never compare the short term to the entire long PRODUCT_DESCRIPTION_NORM with NGRAM_SEARCH. REGEXP_EXTRACT_ALL must NOT be used as the ARRAY source on this production cluster.
 - Port/country values are standardized. Countries resolve canonically and then use exact normalized equality. Ports resolve against DISTINCT standardized candidates (exact > contains > NGRAM_SEARCH >= 0.90) and fact rows then use exact normalized equality. Companies keep separate candidate-resolution rules.
@@ -350,7 +351,7 @@ Sanitize only user-provided HS text before SQL. Never normalize the physical hs_
 FORBIDDEN on hs_code: REGEXP_REPLACE, nested REPLACE, punctuation-removal regexes, and numeric casts.
 
 Canonical operators (MUST NOT VARY BETWEEN SESSIONS):
-- One 2/4/6-digit prefix: td.hs_code LIKE CONCAT('<code>', '%').
+- One 2/4/6-digit prefix: td.hs_code LIKE '<code>%'.
 - Multiple hierarchical prefixes: combine direct bare-column prefix predicates with a parenthesized OR group, for example (td.hs_code LIKE '19%' OR td.hs_code LIKE '20%' OR td.hs_code LIKE '21%'). Never wrap hs_code in SUBSTR, LEFT, REGEXP_REPLACE, or casts for filtering. This applies even when prefix lengths differ; preserve each supplied prefix exactly.
 - Any supplied HS digit string, including 8/10/12+ digit national extensions, is a prefix by default: td.hs_code LIKE '<code>%'. Use equality only when the CURRENT user explicitly requests exact HS / exact HS code. Never infer exactness from length.
 - HS-only query (for example HS5201 / 5201 with no product): use HS only; do not add PRODUCT_DESCRIPTION_NORM.
@@ -895,7 +896,7 @@ Use PRODUCT_DESCRIPTION_NORM as the ONLY product filter with the same determinis
 Canonical Product Match (CRITICAL)
 For a single ASCII product token length >=4:
 (
-  td.product_description_norm LIKE CONCAT('%', '<TERM_NORM>', '%')
+  td.product_description_norm LIKE '%<TERM_NORM>%'
   OR (ARRAY_COUNT(
        tok -> (
          CHAR_LENGTH(tok) BETWEEN <TERM_LEN_MINUS_2_FLOOR_2> AND <TERM_LEN_PLUS_2>
@@ -907,7 +908,7 @@ For a single ASCII product token length >=4:
 
 Example COTTON:
 (
-  td.product_description_norm LIKE CONCAT('%', 'COTTON', '%')
+  td.product_description_norm LIKE '%COTTON%'
   OR (ARRAY_COUNT(tok -> (CHAR_LENGTH(tok) BETWEEN 4 AND 8 AND NGRAM_SEARCH(tok, 'COTTON', 2) >= 0.80), SPLIT_BY_STRING(td.product_description_norm, ' ')) > 0)
 )
 
@@ -1219,20 +1220,26 @@ Aggregate first at unit_norm + comparable_entity_norm:
 - entity_total_qty = SUM(QUANTITY)
 - entity_avg_unit_price = entity_total_value_usd / NULLIF(entity_total_qty, 0)
 
-Unit eligibility:
+Unit eligibility (applies ONLY when the user does NOT specify a unit):
 Before outlier filtering, keep only unit_norm values with COUNT(DISTINCT comparable_entity_norm) >= 4.
 
-Quantity outlier guard:
-Within each eligible unit_norm, compute qty_p25 over entity-level entity_total_qty. Keep only entities where entity_total_qty >= qty_p25.
+Quantity outlier guard (applies ONLY when the user does NOT specify a unit, or as allowed by the unit-specified ranking rule below):
+Compute qty_p25 in a separate grouped percentile CTE over the already materialized entity-level rows, never as a window percentile. Group that percentile CTE by unit_norm, and also by product_dimension whenever product_dimension is part of the price-comparison grain. Use PERCENTILE_CONT(CAST(entity_total_qty AS DOUBLE), 0.25) AS qty_p25, then JOIN the percentile CTE back on exactly those grouping keys and keep only entities where entity_total_qty >= qty_p25.
 
-If user specifies a unit:
-Filter to that unit_norm. For simple average price reporting, unit eligibility and qty_p25 may be skipped by default. For price ranking/comparison, apply qty_p25 when enough comparable entities exist.
+If user specifies a unit (DETERMINISTIC — MUST NOT VARY BETWEEN SESSIONS):
+Filter to that unit_norm. Unit eligibility (>= 4 entities) does NOT apply, because the unit is already fixed by the user.
+- Simple average price reporting (no ranking/comparison/cheapest/expensive/best wording): do NOT apply qty_p25. Use all retained entities in that unit_norm.
+- Price ranking/comparison (cheapest/expensive/best/highest/lowest price, price by entity, compare prices): apply qty_p25 within that unit_norm ONLY if COUNT(DISTINCT comparable_entity_norm) >= 4 in that unit_norm. If fewer than 4 distinct comparable entities exist, do NOT apply qty_p25 and rank all retained entities.
+- Never use "may", "optionally", or judgment-based thresholds for this decision; follow these rules exactly.
+
+Plan requirement:
+The SQL Implementation Plan MUST explicitly state whether qty_p25 was applied or not applied, and the reason (no unit specified / unit specified + simple average / unit specified + ranking with >= 4 entities / unit specified + ranking with < 4 entities).
 
 Supplier/buyer/entity price output:
 Return retained comparable_entity_norm, unit_norm, entity_avg_unit_price, entity_total_value_usd, and entity_total_qty.
 
 Global product/HS average price output:
-After unit eligibility and qty_p25 filtering, compute per unit_norm:
+After unit eligibility and qty_p25 filtering (only where they apply under the rules above), compute per unit_norm:
 
 - avg_unit_price = SUM(entity_total_value_usd) / NULLIF(SUM(entity_total_qty), 0)
 - total_value_usd = SUM(entity_total_value_usd)
@@ -1823,7 +1830,7 @@ B) PORT_OF_ORIGIN / PORT_OF_DESTINATION
 - Never repair by attaching LIKE or NGRAM_SEARCH as an OR predicate across every shipment row.
 
 C) BUYER_COMPANY / SELLER_COMPANY
-- Keep company matching according to the authoritative plan. Default contains matching may use column_name LIKE CONCAT('%', 'UPPERCASE SEARCH TEXT', '%') after normalizing the user literal once.
+- Keep company matching according to the authoritative plan. Default contains matching may use column_name LIKE '%UPPERCASE SEARCH TEXT%' after normalizing the user literal once.
 - If typo-tolerant company resolution is required, use a DISTINCT candidate-resolution CTE, then filter fact rows by the resolved candidate.
 
 D) Countries
@@ -1833,7 +1840,7 @@ D) Countries
 
 E) Other text columns
 - For contains matching, keep the stored column bare and normalize only the user literal once:
-  column_name LIKE CONCAT('%', 'UPPERCASE SEARCH TEXT', '%')
+  column_name LIKE '%UPPERCASE SEARCH TEXT%'
 
 - Never use ILIKE.
 - Never use JAROWINKLER_SIMILARITY, LEVENSHTEIN, word_similarity, the PostgreSQL trigram % operator, SOUNDEX, or AI_SIMILARITY as a repair shortcut.

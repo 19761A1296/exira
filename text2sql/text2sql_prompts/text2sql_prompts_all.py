@@ -1045,6 +1045,7 @@ Validated production compatibility rules for this target:
 - FULL OUTER JOIN and the required window functions (LAG, ROW_NUMBER, SUM OVER) are supported and may be used exactly where the engines require them.
 - COUNT_IF is NOT available. Use SUM(CASE WHEN <condition> THEN 1 ELSE 0 END).
 - String concatenation: use CONCAT(...). Do NOT rely on ||.
+- LIKE patterns: write the pattern as one plain literal, e.g. col LIKE '%TEXT%' or hs_code LIKE '50%'. Do NOT build LIKE patterns with CONCAT(...).
 - String aggregation: use GROUP_CONCAT when string aggregation is genuinely required; for deterministic deduplication, deduplicate in a prior CTE/subquery before GROUP_CONCAT.
 - Product fuzzy spelling support: NGRAM_SEARCH(text, pattern, 2), ARRAY_COUNT, SPLIT_BY_STRING, CHAR_LENGTH and ABS are available. PRODUCT_DESCRIPTION_NORM is the ONLY product-description column allowed for Text2SQL. It is already uppercase, whitespace-clean, and special-character-normalized in storage. Use ONLY the canonical token-level exact+fuzzy predicate defined in PRODUCT IDENTIFICATION below: exact LIKE on product_description_norm plus NGRAM_SEARCH over tokens produced directly by SPLIT_BY_STRING(product_description_norm, ' '), threshold 0.80, token length difference <= 2. Never wrap product_description_norm in UPPER, LOWER, TRIM, REGEXP_REPLACE, or other normalization functions. Never compare the short product term to the entire long PRODUCT_DESCRIPTION_NORM with NGRAM_SEARCH. Do NOT use REGEXP_EXTRACT_ALL as the ARRAY source on this production cluster; it is not array-typed here.
 - Port/country values are standardized, uppercase, and whitespace-clean. Countries resolve to a canonical country and then use direct exact equality. Ports resolve against DISTINCT standardized candidates (exact > contains > NGRAM_SEARCH >= 0.90) and fact rows then use direct exact equality. Companies keep their separate candidate-resolution rules.
@@ -1666,7 +1667,7 @@ Let <TERM_NORM> be the normalized user product phrase (uppercase, trimmed; optio
 For a single ASCII product token of length >= 4, use:
 
 (
-  td.product_description_norm LIKE CONCAT('%', '<TERM_NORM>', '%')
+  td.product_description_norm LIKE '%<TERM_NORM>%'
   OR (ARRAY_COUNT(
        tok -> (
          CHAR_LENGTH(tok) BETWEEN <TERM_LEN_MINUS_2_FLOOR_2> AND <TERM_LEN_PLUS_2>
@@ -1678,7 +1679,7 @@ For a single ASCII product token of length >= 4, use:
 
 Example for COTTON (length 6):
 (
-  td.product_description_norm LIKE CONCAT('%', 'COTTON', '%')
+  td.product_description_norm LIKE '%COTTON%'
   OR (ARRAY_COUNT(
        tok -> (CHAR_LENGTH(tok) BETWEEN 4 AND 8 AND NGRAM_SEARCH(tok, 'COTTON', 2) >= 0.80),
        SPLIT_BY_STRING(td.product_description_norm, ' ')
@@ -3558,7 +3559,7 @@ B) PORT_OF_ORIGIN / PORT_OF_DESTINATION
 - Never repair by attaching LIKE or NGRAM_SEARCH as an OR predicate across every shipment row.
 
 C) BUYER_COMPANY / SELLER_COMPANY
-- Keep company matching according to the authoritative plan. Default contains matching may use column_name LIKE CONCAT('%', 'SEARCH TEXT', '%') after the user literal has been normalized to uppercase outside the row expression.
+- Keep company matching according to the authoritative plan. Default contains matching may use column_name LIKE '%SEARCH TEXT%' after the user literal has been normalized to uppercase outside the row expression.
 - If typo-tolerant company resolution is required, use a DISTINCT candidate-resolution CTE, then filter fact rows by the resolved candidate.
 
 D) Countries
@@ -3568,7 +3569,7 @@ D) Countries
 
 E) Other text columns
 - For contains matching use:
-  column_name LIKE CONCAT('%', 'SEARCH TEXT', '%')
+  column_name LIKE '%SEARCH TEXT%'
 
 - Never use ILIKE.
 - Never use JAROWINKLER_SIMILARITY, LEVENSHTEIN, word_similarity, the PostgreSQL trigram % operator, SOUNDEX, or AI_SIMILARITY as a repair shortcut.

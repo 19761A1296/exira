@@ -443,6 +443,12 @@ PRODUCT_MATCH_STOPWORDS = {"A", "AN", "THE", "OF", "AND", "OR", "FOR", "WITH", "
 def _sql_string_literal(value: str) -> str:
     return "'" + sanitize_sql_literal(value) + "'"
 
+def _sql_like_contains(value: str) -> str:
+    return "'%" + sanitize_sql_literal(value) + "%'"
+
+def _sql_like_prefix(value: str) -> str:
+    return "'" + sanitize_sql_literal(value) + "%'"
+
 def product_match_tokens(product_term: str) -> List[str]:
     norm = normalize_product_key(product_term)
     tokens = re.findall(r"[A-Z0-9]+", norm)
@@ -460,8 +466,7 @@ def build_canonical_product_match_sql(product_term: str, alias: str = "td") -> s
     norm = normalize_product_key(product_term)
     if not norm:
         return "1 = 1"
-    phrase_lit = _sql_string_literal(norm)
-    exact_phrase = f"{alias}.product_description_norm LIKE CONCAT('%', {phrase_lit}, '%')"
+    exact_phrase = f"{alias}.product_description_norm LIKE {_sql_like_contains(norm)}"
     tokens = product_match_tokens(norm)
     if not tokens:
         return exact_phrase
@@ -469,7 +474,7 @@ def build_canonical_product_match_sql(product_term: str, alias: str = "td") -> s
     token_predicates = []
     for token in tokens:
         token_lit = _sql_string_literal(token)
-        exact_token = f"{alias}.product_description_norm LIKE CONCAT('%', {token_lit}, '%')"
+        exact_token = f"{alias}.product_description_norm LIKE {_sql_like_contains(token)}"
         if token.isascii() and token.isalnum() and len(token) >= 4:
             min_len = max(2, len(token) - 2)
             max_len = len(token) + 2
@@ -511,11 +516,10 @@ def build_canonical_hs_scope_sql(
     }
     parts = []
     for code in codes:
-        lit = _sql_string_literal(code)
         if code in exact_set:
-            parts.append(f"{alias}.hs_code = {lit}")
+            parts.append(f"{alias}.hs_code = {_sql_string_literal(code)}")
         else:
-            parts.append(f"{alias}.hs_code LIKE CONCAT({lit}, '%')")
+            parts.append(f"{alias}.hs_code LIKE {_sql_like_prefix(code)}")
     return parts[0] if len(parts) == 1 else "(" + " OR ".join(parts) + ")"
 
 def trim_json_for_memory(value: Any, max_list_items: int = RESULT_ROWS_MEMORY_LIMIT, max_str_len: int = 5000) -> Any:
@@ -1693,7 +1697,7 @@ def _rewrite_literal_hs_exactness(sql: str, exact_codes: Optional[List[str]] = N
         code = normalize_hs_token(m.group("code"))
         if not code or code in exact_set:
             return m.group(0)
-        return f"{m.group('col')} LIKE CONCAT('{code}', '%')"
+        return f"{m.group('col')} LIKE '{code}%'"
     s = eq_re.sub(repl_eq, s)
 
     in_re = re.compile(r"(?is)(?P<col>(?:[A-Za-z_][A-Za-z0-9_]*\.)?hs_code)\s+IN\s*\((?P<items>[^)]*)\)")
@@ -1711,9 +1715,20 @@ def _rewrite_literal_hs_exactness(sql: str, exact_codes: Optional[List[str]] = N
             if code in exact_set:
                 parts.append(f"{m.group('col')} = '{code}'")
             else:
-                parts.append(f"{m.group('col')} LIKE CONCAT('{code}', '%')")
+                parts.append(f"{m.group('col')} LIKE '{code}%'")
         return parts[0] if len(parts) == 1 else "(" + " OR ".join(parts) + ")"
     return in_re.sub(repl_in, s)
+
+_LIKE_CONCAT_LITERALS_RE = re.compile(
+    r"(?i)LIKE\s+CONCAT\(\s*((?:'(?:[^']|'')*'\s*,\s*)*'(?:[^']|'')*')\s*\)"
+)
+
+def _collapse_literal_like_concat(sql: str) -> str:
+    """Rewrite LIKE CONCAT('<lit>', ...) built only from string literals into LIKE '<joined>'."""
+    def _collapse(m: re.Match) -> str:
+        parts = re.findall(r"'((?:[^']|'')*)'", m.group(1))
+        return "LIKE '" + "".join(parts) + "'"
+    return _LIKE_CONCAT_LITERALS_RE.sub(_collapse, sql or "")
 
 def enforce_static_velodb_sql_contract(sql: str, user_query: str = "") -> str:
     """Canonicalize stale model SQL to the optimized production access contract."""
@@ -1768,6 +1783,10 @@ def enforce_static_velodb_sql_contract(sql: str, user_query: str = "") -> str:
     # Prefix is the default even for long national tariff codes; equality survives only
     # when the CURRENT user explicitly requested exact HS semantics.
     s = _rewrite_literal_hs_exactness(s, extract_exact_hs_codes(user_query))
+
+    # Collapse LIKE CONCAT('%', 'X', '%') / CONCAT('X', '%') / CONCAT('%', 'X') into a plain
+    # LIKE literal. Only fires when every CONCAT argument is a quoted literal.
+    s = _collapse_literal_like_concat(s)
 
     return s
 

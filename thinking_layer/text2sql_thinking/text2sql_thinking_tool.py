@@ -693,7 +693,7 @@ def _rewrite_literal_hs_exactness(sql: str, exact_codes: Optional[List[str]] = N
         code = normalize_hs_token(m.group("code"))
         if not code or code in exact_set:
             return m.group(0)
-        return f"{m.group('col')} LIKE CONCAT('{code}', '%')"
+        return f"{m.group('col')} LIKE '{code}%'"
     s = eq_re.sub(repl_eq, s)
     in_re = re.compile(r"(?is)(?P<col>(?:[A-Za-z_][A-Za-z0-9_]*\.)?hs_code)\s+IN\s*\((?P<items>[^)]*)\)")
     def repl_in(m: re.Match) -> str:
@@ -709,9 +709,20 @@ def _rewrite_literal_hs_exactness(sql: str, exact_codes: Optional[List[str]] = N
             if code in exact_set:
                 parts.append(f"{m.group('col')} = '{code}'")
             else:
-                parts.append(f"{m.group('col')} LIKE CONCAT('{code}', '%')")
+                parts.append(f"{m.group('col')} LIKE '{code}%'")
         return parts[0] if len(parts) == 1 else "(" + " OR ".join(parts) + ")"
     return in_re.sub(repl_in, s)
+
+_LIKE_CONCAT_LITERALS_RE = re.compile(
+    r"(?i)LIKE\s+CONCAT\(\s*((?:'(?:[^']|'')*'\s*,\s*)*'(?:[^']|'')*')\s*\)"
+)
+
+def _collapse_literal_like_concat(sql: str) -> str:
+    """Rewrite LIKE CONCAT('<lit>', ...) built only from string literals into LIKE '<joined>'."""
+    def _collapse(m: re.Match) -> str:
+        parts = re.findall(r"'((?:[^']|'')*)'", m.group(1))
+        return "LIKE '" + "".join(parts) + "'"
+    return _LIKE_CONCAT_LITERALS_RE.sub(_collapse, sql or "")
 
 def enforce_static_velodb_sql_contract(sql: str, user_query: str = "") -> str:
     """Canonicalize stale model SQL to the optimized thinking production access contract."""
@@ -760,6 +771,10 @@ def enforce_static_velodb_sql_contract(sql: str, user_query: str = "") -> str:
     )
     s = hs_prefix_in_re.sub(_rewrite_hs_prefix_in_to_like, s)
     s = _rewrite_literal_hs_exactness(s, extract_exact_hs_codes(user_query))
+
+    # Collapse LIKE CONCAT('%', 'X', '%') / CONCAT('X', '%') / CONCAT('%', 'X') into a plain
+    # LIKE literal. Only fires when every CONCAT argument is a quoted literal.
+    s = _collapse_literal_like_concat(s)
 
     return s
 
