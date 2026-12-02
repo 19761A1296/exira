@@ -184,14 +184,17 @@ def summarise_answers(request: str, answers: list, scope: str = "last") -> str:
 
 
 def capture(answers: list, question: str, answer: str,
-            limit: int = MAX_ANSWERS) -> list:
-    """Append one answered turn, keeping the newest `limit`. Returns the list."""
+            limit: int = MAX_ANSWERS, trace: dict | None = None) -> list:
+    """Append one answered turn, preserving its compact/full trace for recall."""
     question = (question or "").strip()
     answer = (answer or "").strip()
     if not answer:
         return answers
 
-    answers.append({"question": question, "answer": answer})
+    item = {"question": question, "answer": answer}
+    if isinstance(trace, dict) and trace:
+        item["trace"] = trace
+    answers.append(item)
     if len(answers) > limit:
         del answers[:len(answers) - limit]
     return answers

@@ -13,10 +13,19 @@ from summarizer.web_search import web_search, as_context
 from summarizer.memory_answer import answer_from_memory
 from summarizer.clarify import options_from, answers_question, rejection_message
 from summarizer.answer_recall import summarise_answers, capture
+from summarizer.hs_scope_recall import answer_hs_scope_recall
+from summarizer.captured_response_memory import compact_captured_responses
 from trade_decision.trade_decision_orchestrator import attach_trade_decisions
 from trade_decision.trade_mini_connector import execute_trade_parent
 from thinking_layer.src.thinking_master import run as thinking_run
 from database import info_database as db
+from currency.currency_resolver import (
+    resolve_currency_context,
+    rewrite_query_to_usd,
+    convert_engine_response_for_user,
+    convert_result_for_user,
+    currency_trace,
+)
 
 MAX_SESSION_QUERIES = 5
 HISTORY_LIMIT = 12
@@ -33,7 +42,7 @@ YES = {"y", "yes", "ok", "proceed", "run"}
 
 
 
-def build_memory(user_product_info, old_session, append_queries, persona) -> dict:
+def build_memory(user_product_info, old_session, append_queries, persona, answers=None) -> dict:
 
     return {
 
@@ -44,6 +53,8 @@ def build_memory(user_product_info, old_session, append_queries, persona) -> dic
         "current_session_queries": append_queries[-MAX_SESSION_QUERIES:],
 
         "persona": persona_to_text(persona) if persona else "",
+
+        "captured_responses": compact_captured_responses(answers),
 
     }
 
@@ -423,7 +434,7 @@ def begin_session(old_session_memory: str = "", user_product_info: str = "",
 
 
 
-    memory = build_memory(user_product_info, old_session_memory, append_queries, persona)
+    memory = build_memory(user_product_info, old_session_memory, append_queries, persona, answers)
 
     candidates = collect_hs_from_memory(memory, HS2_DOMAIN_MAP)
 
@@ -451,6 +462,7 @@ def begin_session(old_session_memory: str = "", user_product_info: str = "",
         "selecting": selecting,
         "memory": memory,
         "last_trade_execution": None,
+        "currency_context": {"active": False, "status": "no_conversion"},
     }
 
 
@@ -498,6 +510,8 @@ def begin_session(old_session_memory: str = "", user_product_info: str = "",
         - trade-success detection
         """
         question = _trade_task_query(task)
+        currency_ctx = state.get("currency_context") or {}
+        execution_question = rewrite_query_to_usd(question, currency_ctx)
 
         if not question:
             return {
@@ -510,10 +524,11 @@ def begin_session(old_session_memory: str = "", user_product_info: str = "",
                 "generated_questions": [],
             }
 
-        resp = ENGINE.send(
+        raw_resp = ENGINE.send(
             sid,
-            question,
+            execution_question,
         )
+        resp = convert_engine_response_for_user(raw_resp, currency_ctx)
 
         state["options"] = (
             render(resp)
@@ -612,10 +627,11 @@ def begin_session(old_session_memory: str = "", user_product_info: str = "",
                     f"-> {chosen}"
                 )
 
-                resp = ENGINE.send(
+                raw_resp = ENGINE.send(
                     sid,
-                    chosen,
+                    rewrite_query_to_usd(chosen, currency_ctx),
                 )
+                resp = convert_engine_response_for_user(raw_resp, currency_ctx)
 
                 state["options"] = (
                     render(resp)
@@ -643,7 +659,7 @@ def begin_session(old_session_memory: str = "", user_product_info: str = "",
                     }
 
         said = collect_text(resp)
-        last = resp
+        last_raw = raw_resp
 
         # ----------------------------------------------------
         # Existing confirmation behavior
@@ -661,17 +677,18 @@ def begin_session(old_session_memory: str = "", user_product_info: str = "",
                 .lower()
                 in YES
             ):
-                done = ENGINE.confirm(
+                done_raw = ENGINE.confirm(
                     sid,
                     "proceed",
                 )
 
             else:
-                done = ENGINE.confirm(
+                done_raw = ENGINE.confirm(
                     sid,
                     "cancel",
                 )
 
+            done = convert_engine_response_for_user(done_raw, currency_ctx)
             state["options"] = (
                 render(done)
                 or state["options"]
@@ -682,15 +699,15 @@ def begin_session(old_session_memory: str = "", user_product_info: str = "",
                 or said
             )
 
-            last = done
+            last_raw = done_raw
 
         return {
             "status": "FINAL",
             "text": said,
-            "ok": trade_succeeded(last),
+            "ok": trade_succeeded(last_raw),
             "pending": False,
             "needs_answer": False,
-            "data": last,
+            "data": resp if raw_resp is last_raw else convert_engine_response_for_user(last_raw, currency_ctx),
             "generated_questions": [],
         }
 
@@ -711,6 +728,8 @@ def begin_session(old_session_memory: str = "", user_product_info: str = "",
         query = _trade_task_query(
             task
         )
+        currency_ctx = state.get("currency_context") or {}
+        execution_query = rewrite_query_to_usd(query, currency_ctx)
 
         dependency_answers = (
             task.get(
@@ -720,17 +739,18 @@ def begin_session(old_session_memory: str = "", user_product_info: str = "",
         )
 
         # HS layer once before the thinking loop (never the picker).
-        hs_trace = ENGINE.prepare_hs_for_thinking(sid, query)
+        hs_trace = ENGINE.prepare_hs_for_thinking(sid, execution_query)
         if hs_trace:
             print("[HS LAYER · THINKING]", json.dumps(
                 [(p["product"], p["status"], p["final_codes"]) for p in hs_trace.get("products") or []]
             ))
 
-        final = thinking_run(
-            query,
+        final_raw = thinking_run(
+            execution_query,
             sid,
             dependency_answers=dependency_answers,
         )
+        final = convert_result_for_user(final_raw, currency_ctx)
 
         print("\n========== THINKING LAYER ==========")
         for step in final.get("steps") or []:
@@ -971,6 +991,17 @@ def begin_session(old_session_memory: str = "", user_product_info: str = "",
             state["memory"],
         )
 
+        has_trade = any((n.get("route") or "TRADE") == "TRADE" for n in flow.get("questions", []))
+        currency_ctx = resolve_currency_context(question, state["memory"]) if has_trade else {"active": False, "status": "no_conversion"}
+        state["currency_context"] = currency_ctx
+        if currency_ctx.get("status") in {"ambiguous", "error"}:
+            detail = currency_ctx.get("ambiguity") or currency_ctx.get("reason") or "Currency could not be resolved safely."
+            return f"I could not safely resolve the currency for this trade query. {detail} Please specify the currency name or ISO code."
+        if currency_ctx.get("active"):
+            print("\n===== CURRENCY RESOLVER =====")
+            print(json.dumps(currency_trace(currency_ctx), indent=2, ensure_ascii=False, default=str))
+            print("================================\n")
+
         # NEW: TRADE -> TEXT2SQL / THINKING / SPLIT decision.
         # This stage only annotates TRADE parent nodes.
         flow = attach_trade_decisions(flow)
@@ -993,7 +1024,8 @@ def begin_session(old_session_memory: str = "", user_product_info: str = "",
             if not pick or pick.lower() in EXIT_WORDS:
                 return "Stopped there — no HS scope was chosen."
 
-            resp = ENGINE.send(sid, pick)
+            raw_resp = ENGINE.send(sid, pick)
+            resp = convert_engine_response_for_user(raw_resp, state.get("currency_context") or {})
             state["options"] = render(resp) or state["options"]
             state["selecting"] = ENGINE.scope_pending(sid)
 
@@ -1038,7 +1070,8 @@ def begin_session(old_session_memory: str = "", user_product_info: str = "",
 
             try:
 
-                resp = ENGINE.send(sid, text)
+                raw_resp = ENGINE.send(sid, text)
+                resp = convert_engine_response_for_user(raw_resp, state.get("currency_context") or {})
 
                 state["options"] = render(resp) or state["options"]
 
@@ -1067,6 +1100,23 @@ def begin_session(old_session_memory: str = "", user_product_info: str = "",
                     continue
 
             else:
+
+                # ---- deterministic HS-scope recall ----
+                state["memory"]["hs_cache"] = ENGINE.hs_cache(sid)
+                hs_recall = answer_hs_scope_recall(
+                    text,
+                    current_scope=ENGINE.current_scope(sid),
+                    hs_cache=state["memory"].get("hs_cache") or {},
+                    recent_questions=append_queries,
+                    captured_responses=answers,
+                )
+                if hs_recall is not None:
+                    answer = hs_recall
+                    print(f"\n{answer}\n")
+                    history.append({"role": "USER", "content": text})
+                    history.append({"role": "EXIRA", "content": answer})
+                    history = history[-HISTORY_LIMIT:]
+                    continue
 
                 # ---- resolve, then split, tag and walk ----
 

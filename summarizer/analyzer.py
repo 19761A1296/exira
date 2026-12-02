@@ -21,6 +21,7 @@ On any failure it passes the message through unchanged, so a broken analyzer
 degrades to plain routing rather than breaking the chat.
 """
 
+import difflib
 import json
 import os
 import re
@@ -69,6 +70,80 @@ BUSINESS_SELF_REFERENCE_RE = re.compile(
 
 def _needs_business_identity_resolution(message: str) -> bool:
     return bool(BUSINESS_SELF_REFERENCE_RE.search(message or ""))
+
+
+MAX_SPELLING_CORRECTIONS = int(os.getenv("ANALYZER_MAX_SPELLING_CORRECTIONS", "8"))
+
+
+def _safe_spelling_corrections(value, message: str) -> list:
+    """Validate model-proposed typo fixes before they can touch a direct query.
+
+    The Analyzer may suggest only small, high-confidence trade-entity spelling
+    normalizations. This includes obvious typos and common phonetic/transliteration
+    variants (for example "jabal ali" -> "Jebel Ali"). The guard keeps this
+    deterministic: the source text must actually occur in the user's message,
+    the replacement must remain spelling-similar, and pure numeric content
+    (HS codes, dates, quantities, currency amounts) is never modified here.
+    """
+    if not isinstance(value, list):
+        return []
+
+    original = str(message or "")
+    accepted = []
+    seen = set()
+
+    for item in value[:MAX_SPELLING_CORRECTIONS]:
+        if not isinstance(item, dict):
+            continue
+
+        src = str(item.get("from") or item.get("original") or "").strip()
+        dst = str(item.get("to") or item.get("corrected") or "").strip()
+        kind = str(item.get("type") or item.get("kind") or "trade_term").strip().lower()
+
+        if not src or not dst or src.casefold() == dst.casefold():
+            continue
+        if len(src) > 80 or len(dst) > 80:
+            continue
+        if re.fullmatch(r"[\d\s.,:/+%$€£¥₹()-]+", src):
+            continue
+        if not re.search(re.escape(src), original, flags=re.IGNORECASE):
+            continue
+
+        # A safe normalization must remain recognisably the same lexical entity.
+        # This blocks semantic expansions such as "rice" -> "basmati rice" or
+        # "UAE" -> "Dubai" while allowing close typo/transliteration variants
+        # such as "jabel ali" / "jabal ali" / "jebal ali" -> "Jebel Ali".
+        similarity = difflib.SequenceMatcher(
+            None, re.sub(r"\s+", " ", src.casefold()),
+            re.sub(r"\s+", " ", dst.casefold()),
+        ).ratio()
+        if similarity < 0.72:
+            continue
+        if abs(len(src.split()) - len(dst.split())) > 1:
+            continue
+
+        marker = (src.casefold(), dst.casefold())
+        if marker in seen:
+            continue
+        seen.add(marker)
+        accepted.append({"from": src, "to": dst, "type": kind})
+
+    return accepted
+
+
+def _apply_spelling_corrections(message: str, corrections: list) -> str:
+    """Apply only validated typo replacements to the user's original wording."""
+    text = " ".join(str(message or "").strip().split())
+    for item in corrections or []:
+        src = str(item.get("from") or "").strip()
+        dst = str(item.get("to") or "").strip()
+        if not src or not dst:
+            continue
+        text = re.sub(
+            re.escape(src), lambda _m, replacement=dst: replacement,
+            text, flags=re.IGNORECASE,
+        )
+    return text
 
 
 _FRESH_DISCOVERY_RE = re.compile(
@@ -210,6 +285,7 @@ Return strict JSON only. No markdown fences, no prose before or after.
   "message": "Only for OFF_TOPIC: one or two lines to show the user. Empty otherwise.",
   "recall_scope": "Only for ANSWER_RECALL: last | all. Empty otherwise.",
   "dropped_note": "Only when you dropped part of a multi-part message: one short line naming what you skipped. Empty otherwise.",
+  "spelling_corrections": [{{"from": "exact misspelling from current_message", "to": "correct spelling", "type": "port | country | city | product | commodity | trade_term"}}],
   "unresolved_slots": ["Anything still genuinely missing, or empty array"],
   "notes": "One short line of reasoning. Internal only."
 }}
@@ -280,7 +356,52 @@ NOT ANSWER_RECALL
 - "summarise demand for cotton" is a new trade question.
 Those three stay NEW_INTENT. The test is whether they are asking you to go back
 over something you already said.
- 
+
+TRADE ENTITY NORMALIZATION — SMALL, HIGH-CONFIDENCE CORRECTIONS ONLY
+
+Normalize minor spelling mistakes AND common phonetic/transliteration variants in
+trade-relevant entities in the CURRENT message when the intended entity is clear.
+This is a narrow entity-normalization permission, NOT permission to rewrite,
+enrich, reinterpret or broaden the query.
+
+Allowed targets include:
+- ports and logistics locations:
+  "jabel ali" -> "Jebel Ali"
+  "jabal ali" -> "Jebel Ali"
+  "jebal ali" -> "Jebel Ali"
+  "jebel ally" -> "Jebel Ali"
+- countries / states / cities: "vietnm" -> "Vietnam", "bangaladesh" -> "Bangladesh"
+- products / commodities: "coton yarn" -> "cotton yarn", "polyester fabrc" -> "polyester fabric"
+- ordinary trade terms when the intended term is unambiguous
+
+A pronunciation/transliteration variant is allowed only when it still clearly
+refers to the SAME entity. For example, "jabal ali" may be normalized to
+"Jebel Ali" because it is a close rendering of the same port name. This must
+never become entity substitution, entity expansion or semantic enrichment.
+
+STRICT LIMITS:
+- Preserve the user's meaning, deliverable, filters, ranking, direction and scope.
+- Do NOT paraphrase or improve grammar merely for style.
+- Do NOT turn a broad product into a narrower one: "rice" must never become
+  "basmati rice" unless the user wrote basmati.
+- Do NOT replace a country with a city/port or vice versa.
+- Do NOT expand abbreviations just because you know them.
+- Do NOT alter HS codes, dates, quantities, percentages, currency values, units,
+  company identifiers or other numeric literals.
+- Do NOT correct a legal company name unless the canonical own-company identity
+  is already supplied by user_memory under the company-identity rules.
+- If more than one canonical entity is reasonably plausible, make NO correction.
+  Leave the user's text unchanged rather than guessing.
+- A correction must preserve entity TYPE as well as identity: port->same port,
+  country->same country, product->same product. Never country->city, port->country,
+  broad product->specific product, or one company->another company.
+- Every correction MUST be reported in spelling_corrections using the exact text
+  span from current_message as `from`. If no safe correction is needed, return [].
+
+For a direct self-contained NEW_INTENT, resolved_query may differ from the user's
+message only for: (a) necessary canonical own-company identity resolution,
+(b) these high-confidence trade-entity normalizations, and (c) trivial whitespace cleanup.
+
 MULTI-PART MESSAGES
  
 A single message can hold several asks: "who are my top buyers, then book me a
@@ -509,7 +630,8 @@ answer, or rely on anaphora such as "it", "those", "same", "that one", etc.,
 classify it as NEW_INTENT.
  
 For NEW_INTENT, preserve the user's current message exactly except for trivial
-whitespace cleanup AND necessary resolution of known business identity.
+whitespace cleanup, necessary resolution of known business identity, AND the
+high-confidence trade-entity normalizations allowed by TRADE ENTITY NORMALIZATION.
  
 Known first-person business references such as "my company", "my buyers",
 "buyer of mine", "my imports", "from me", "our business" or "we export"
@@ -981,12 +1103,16 @@ def passthrough(message: str, reason: str = "") -> dict:
         "blocked": False,
         "recall": False,
         "recall_scope": "",
+        "spelling_corrections": [],
         "unresolved_slots": [],
         "notes": reason or "passthrough",
     }
 
 
 def _normalize(parsed: dict, message: str) -> dict:
+    spelling_corrections = _safe_spelling_corrections(
+        parsed.get("spelling_corrections"), message
+    )
     relation = str(parsed.get("relation") or "").upper().strip()
     if relation not in RELATIONS:
         relation = "NEW_INTENT"
@@ -1010,10 +1136,12 @@ def _normalize(parsed: dict, message: str) -> dict:
         resolved = ""
         block_msg = ""
         dropped_note = ""
+        spelling_corrections = []
 
     elif blocked:
       resolved = ""
       dropped_note = ""          # a full block is not a partial drop
+      spelling_corrections = []
 
       if not block_msg:
           block_msg = DEFAULT_BLOCK_MESSAGE
@@ -1030,7 +1158,8 @@ def _normalize(parsed: dict, message: str) -> dict:
            and not dropped_note
            and not _needs_business_identity_resolution(message)
        ):
-           resolved = " ".join((message or "").strip().split())
+           # Preserve the original query while allowing only validated typo fixes.
+           resolved = _apply_spelling_corrections(message, spelling_corrections)
 
       if not resolved:
           resolved = " ".join((message or "").strip().split())
@@ -1072,6 +1201,7 @@ def _normalize(parsed: dict, message: str) -> dict:
         "blocked": blocked,
         "recall": recall,
         "recall_scope": recall_scope,
+        "spelling_corrections": spelling_corrections,
         "unresolved_slots": [] if (blocked or recall)
                             else as_list(parsed.get("unresolved_slots")),
         "notes": str(parsed.get("notes") or "").strip(),
@@ -1090,11 +1220,39 @@ def _log(message: str, result: dict) -> dict:
             print(f"    resolved: {result['resolved_query'][:]}")
             if result["dropped_note"]:
                 print(f"    dropped : {result['dropped_note']}")
+        if result.get("spelling_corrections"):
+            rendered = ", ".join(
+                f"{c.get('from')} -> {c.get('to')}"
+                for c in result["spelling_corrections"]
+            )
+            print(f"    spelling: {rendered}")
         if result["notes"]:
             print(f"    notes   : {result['notes']}")
         if result["unresolved_slots"]:
             print(f"    open    : {result['unresolved_slots']}")
     return result
+
+
+# ───────────────────────── prompt memory ─────────────────────────
+
+def _prompt_memory(memory: dict, max_chars: int = 6000) -> str:
+    """Prioritise recent captured-response evidence in the Analyzer prompt.
+
+    `memory` can contain a large company profile.  Serialising the whole dict and
+    slicing it used to cut off captured responses at the end, which made the
+    Analyzer blind to exact prior execution context.
+    """
+    memory = memory or {}
+    ordered = {
+        "captured_responses": memory.get("captured_responses") or [],
+        "current_session_queries": memory.get("current_session_queries") or [],
+        "hs_cache": memory.get("hs_cache") or {},
+        "old_session_summary": memory.get("old_session_summary") or "",
+        "user_product_info": memory.get("user_product_info") or "",
+        "persona": memory.get("persona") or "",
+    }
+    text = json.dumps(ordered, ensure_ascii=False, default=str)
+    return text[:max_chars]
 
 
 # ───────────────────────── entry point ─────────────────────────
@@ -1111,7 +1269,7 @@ def resolve_query(message: str, history: list = None, memory: dict = None) -> di
 
     prompt = PROMPT_ANALYZER.format(
         history=format_history(history or []),
-        memory=json.dumps(memory or {}, ensure_ascii=False, default=str)[:3000],
+        memory=_prompt_memory(memory or {}),
         message=message,
     )
 

@@ -49,9 +49,18 @@ from summarizer.user_summary import build_user_summary
 from summarizer.user_summary_aggregate import aggregate
 from summarizer.clarify import options_from, answers_question, rejection_message
 from summarizer.answer_recall import summarise_answers, capture, preview
+from summarizer.hs_scope_recall import answer_hs_scope_recall
+from summarizer.captured_response_memory import compact_captured_responses, stamp_execution_context
 from trade_decision.trade_decision_orchestrator import attach_trade_decisions
 from trade_decision.trade_mini_connector import execute_trade_parent
 from thinking_layer.src.thinking_master import run as thinking_run
+from currency.currency_resolver import (
+    resolve_currency_context,
+    rewrite_query_to_usd,
+    convert_engine_response_for_user,
+    convert_result_for_user,
+    currency_trace,
+)
 
 MAX_SESSION_QUERIES = 5
 MAX_ATTEMPTS = 3
@@ -915,6 +924,19 @@ def build_memory() -> dict:
             persona_to_text(S.persona)
             if S.persona
             else "",
+
+        # Keep the conversational layer aware of the HS scopes already resolved
+        # in this engine session.  The deterministic recall handler below uses
+        # this directly; exposing it here also prevents memory prompts from being
+        # blind to scope state that is visible in the UI.
+        "hs_cache":
+            ENGINE.hs_cache(S.sid)
+            if S.sid
+            else {"company": "", "rows": []},
+
+        # Recent captured answers plus compact execution metadata (HS scope,
+        # currency, route). This is authoritative conversational evidence.
+        "captured_responses": compact_captured_responses(S.answers),
     }
 
 
@@ -2586,6 +2608,18 @@ def trace_ok(trace: dict) -> bool:
     return True
 
 
+def current_currency_context() -> dict:
+    return S.get("currency_context") or {"active": False, "status": "no_conversion"}
+
+
+def currency_execution_text(text: str) -> str:
+    return rewrite_query_to_usd(text, current_currency_context())
+
+
+def currency_display_response(resp: dict) -> dict:
+    return convert_engine_response_for_user(resp, current_currency_context())
+
+
 # ─────────────── handlers the connector calls ───────────────
 
 def ui_personal(question: str) -> str:
@@ -2618,6 +2652,7 @@ def _text2sql_task_handler(task: dict) -> dict:
     Trade Router / Mini Connector architecture.
     """
     question = _trade_task_query(task)
+    execution_question = currency_execution_text(question)
 
     if not question:
         return {
@@ -2628,13 +2663,14 @@ def _text2sql_task_handler(task: dict) -> dict:
             "error": "TEXT2SQL task has an empty query.",
         }
 
-    resp = ENGINE.send(S.sid, question)
+    raw_resp = ENGINE.send(S.sid, execution_question)
 
     print(
         "RAW TEXT2SQL ENGINE RESP:",
-        json.dumps(resp, default=str)[:],
+        json.dumps(raw_resp, default=str)[:],
     )
 
+    resp = currency_display_response(raw_resp)
     parsed = consume(resp)
 
     if parsed["options"]:
@@ -2660,7 +2696,8 @@ def _text2sql_task_handler(task: dict) -> dict:
         opts = options_from(asked) or (parsed["options"] or [])[:3]
         pick = opts[0] if opts else question
         print(f"[TEXT2SQL] {task.get('task_id')} clarification auto-answered: {pick}")
-        parsed = consume(ENGINE.send(S.sid, pick))
+        raw_resp = ENGINE.send(S.sid, currency_execution_text(pick))
+        parsed = consume(currency_display_response(raw_resp))
         sync_scope()
 
     if ENGINE.clarification_pending(S.sid):
@@ -2705,12 +2742,12 @@ def _text2sql_task_handler(task: dict) -> dict:
     trace = parsed["trace"]
 
     if parsed["confirm"]:
-        done = ENGINE.confirm(
+        done_raw = ENGINE.confirm(
             S.sid,
             "proceed",
         )
 
-        parsed = consume(done)
+        parsed = consume(currency_display_response(done_raw))
 
         if parsed["options"]:
             S.options = parsed["options"]
@@ -2766,6 +2803,7 @@ def _thinking_task_handler(task: dict) -> dict:
     steps) is kept in S.thinking_results and attached to the turn by finish_flow.
     """
     query = _trade_task_query(task)
+    execution_query = currency_execution_text(query)
 
     dependency_answers = (
         task.get("dependency_answers")
@@ -2774,15 +2812,16 @@ def _thinking_task_handler(task: dict) -> dict:
 
     # HS layer once before the thinking loop (never the picker); the thinking
     # layer's session copy then reads the resolved codes from the cache.
-    hs_trace = ENGINE.prepare_hs_for_thinking(S.sid, query)
+    hs_trace = ENGINE.prepare_hs_for_thinking(S.sid, execution_query)
     if hs_trace:
         S.thinking_hs.append({"question": query, **hs_trace})
 
-    final = thinking_run(
-        query,
+    final_raw = thinking_run(
+        execution_query,
         S.sid,
         dependency_answers=dependency_answers,
     )
+    final = convert_result_for_user(final_raw, current_currency_context())
 
     print(
         "\n========== THINKING LAYER =========="
@@ -3035,10 +3074,14 @@ def finish_flow(out: dict):
         trace["web"] = S.last_web
     if S.thinking_results:
         trace["thinking"] = S.thinking_results
+    currency_ctx = current_currency_context()
+    if currency_ctx.get("active"):
+        trace["currency"] = currency_trace(currency_ctx)
 
+    trace = stamp_execution_context(trace)
     push_turn("assistant", out["answer"], trace)
     record_query(memory_entry(S.flow_text, S.flow_sent))
-    capture(S.answers, S.flow_text, out["answer"])
+    capture(S.answers, S.flow_text, out["answer"], trace=trace)
     if S.session_id is not None:
         db.save_answer(S.session_id, S.flow_text, out["answer"], trace=trace)
 
@@ -3065,8 +3108,8 @@ def resume_clarification(reply: str):
     push_turn("user", chosen)
 
     try:
-        resp = ENGINE.send(S.sid, chosen)
-        parsed = consume(resp)
+        raw_resp = ENGINE.send(S.sid, currency_execution_text(chosen))
+        parsed = consume(currency_display_response(raw_resp))
         if parsed["options"]:
             S.options = parsed["options"]
         sync_scope()
@@ -3088,8 +3131,8 @@ def resume_clarification(reply: str):
             return
 
         if parsed["confirm"]:
-            done = ENGINE.confirm(S.sid, "proceed")
-            parsed = consume(done)
+            done_raw = ENGINE.confirm(S.sid, "proceed")
+            parsed = consume(currency_display_response(done_raw))
             if parsed["options"]:
                 S.options = parsed["options"]
             sync_scope()
@@ -3113,6 +3156,25 @@ def start_flow(text: str, sent: str, memory: dict):
         build_flow(sent, memory),
         memory,
     )
+
+    # Currency conversion sits after Flow Builder/classification and before the
+    # Trade Decision Layer. It runs only when this request actually contains
+    # at least one TRADE node. One frozen rate is shared by the whole request.
+    has_trade = any((n.get("route") or "TRADE") == "TRADE" for n in flow.get("questions", []))
+    currency_ctx = resolve_currency_context(text or sent, memory) if has_trade else {"active": False, "status": "no_conversion"}
+    S.currency_context = currency_ctx
+    if currency_ctx.get("status") in {"ambiguous", "error"}:
+        detail = currency_ctx.get("ambiguity") or currency_ctx.get("reason") or "Currency could not be resolved safely."
+        push_turn(
+            "assistant",
+            f"I could not safely resolve the currency for this trade query. {detail} Please specify the currency name or ISO code.",
+            {"route": "CURRENCY", "currency": currency_trace(currency_ctx)},
+        )
+        return
+    if currency_ctx.get("active"):
+        print("\n===== CURRENCY RESOLVER =====")
+        print(json.dumps(currency_trace(currency_ctx), indent=2, ensure_ascii=False, default=str))
+        print("================================\n")
 
     # New Trade Decision Layer.
     # PERSONAL / WEB nodes remain unchanged.
@@ -3211,7 +3273,8 @@ def handle_message(text: str, from_list: bool = False):
         return
     if S.selecting:
         try:
-            apply_engine_response(ENGINE.send(S.sid, text))
+            raw_resp = ENGINE.send(S.sid, currency_execution_text(text))
+            apply_engine_response(currency_display_response(raw_resp))
         except Exception as exc:
             push_turn("assistant", f"Error: {exc}")
             return
@@ -3224,6 +3287,26 @@ def handle_message(text: str, from_list: bool = False):
         return
 
     memory = build_memory()
+
+    # ---- deterministic HS-scope recall ----
+    # "Which HS code did you use for that analysis?" is not a new trade query.
+    # Answer from the exact active scope/cache before Analyzer -> Flow Builder.
+    hs_recall = answer_hs_scope_recall(
+        text,
+        current_scope=(ENGINE.current_scope(S.sid) if S.sid else {}),
+        hs_cache=memory.get("hs_cache") or {},
+        recent_questions=S.append_queries,
+        captured_responses=S.answers,
+    )
+    if hs_recall is not None:
+        S.last_route = "HS_SCOPE_RECALL"
+        S.last_flow = None
+        push_turn(
+            "assistant",
+            hs_recall,
+            {"route": "HS_SCOPE_RECALL", "scope": ENGINE.current_scope(S.sid) if S.sid else {}},
+        )
+        return
 
     # ---- suggested question is already standalone ----
     #
