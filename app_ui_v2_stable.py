@@ -4645,6 +4645,48 @@ def render_flow_diagram(flow: dict):
 
 
 
+def render_trade_decisions(flow: dict):
+    """Trade decision per TRADE node: q1 -> TEXT2SQL, or q1 -> sq1, sq2 (questions + route only)."""
+    trade_nodes = [
+        q for q in (flow or {}).get("questions") or []
+        if isinstance(q.get("trade_decision"), dict)
+    ]
+    if not trade_nodes:
+        return
+
+    def tag(route) -> str:
+        route = str(route or "?").upper()
+        colour = {"TEXT2SQL": "#1565c0", "THINKING": "#6a1b9a"}.get(route, "#607d8b")
+        return f"<span style='color:{colour};font-weight:600'>{html.escape(route)}</span>"
+
+    def line(qid: str, route, text: str, indent: bool = False) -> str:
+        pad = "margin-left:1.4rem;" if indent else ""
+        return (
+            f"<div style='{pad}margin-bottom:.35rem'>"
+            f"<code>{html.escape(qid)}</code> &nbsp;{tag(route)}<br>"
+            f"<span style='color:#5a6b7d'>{html.escape(str(text or ''))}</span></div>"
+        )
+
+    st.markdown("**Trade decision**")
+    for node in trade_nodes:
+        decision = node["trade_decision"]
+        qid = str(node.get("id") or "q")
+        question = node.get("text") or node.get("query") or ""
+        subqueries = decision.get("subqueries") or []
+
+        if str(decision.get("decision_type") or "").upper() == "SPLIT" and subqueries:
+            parts = [
+                f"<div style='margin-bottom:.2rem'><code>{html.escape(qid)}</code><br>"
+                f"<span style='color:#5a6b7d'>{html.escape(str(question))}</span></div>"
+            ]
+            for sq in subqueries:
+                sid = f"{qid} \u2192 {sq.get('subquery_id') or 'sq'}"
+                parts.append(line(sid, sq.get("execution_route"), sq.get("query"), indent=True))
+            st.markdown("".join(parts), unsafe_allow_html=True)
+        else:
+            st.markdown(line(qid, decision.get("execution_route"), question), unsafe_allow_html=True)
+
+
 def render_resolution(trace: dict):
     """One collapsed expander under the answer: what was sent, and how it split."""
     trace = trace or {}
@@ -4680,6 +4722,8 @@ def render_resolution(trace: dict):
                 )
         elif route:
             st.caption(f"Route: {route}")
+
+        render_trade_decisions(flow)
 
         if res and res.get("unresolved_slots"):
             st.warning("Still open: " + ", ".join(res["unresolved_slots"]))

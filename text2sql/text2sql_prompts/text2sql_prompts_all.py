@@ -1182,7 +1182,6 @@ If any of those triggers appear, do NOT use Mode A.
 - Do NOT introduce SUM/AVG/REGR/PERCENTILE/ROW_NUMBER unless explicitly requested by the user.
 - Exclude NULL/blank in the output fields.
 - Default LIMIT: if the user asks for records/list without specifying N, return 10.
-- Do NOT apply the Data Coverage Engine in Mode A; no coverage columns are returned.
 
  Mode A disambiguation guards
 - “which country is this buyer/seller from” → trade-side country field:
@@ -2285,9 +2284,6 @@ Drill-down: one row per entity with status, prev_value, curr_value, value_change
 Summary: one row (or one per market) with current and gap bounds, dormant_pool_count, reactivated_count, still_dormant_count, new_count, continuing_count, win_back_rate_pct, reactivated_share_of_incoming_pct, reactivated_value_share_pct, comeback_ratio_pct, avg_dormancy_months, and value totals.
 Drill-down: one row per entity with last_active_before_gap, first_active_current, dormancy_months, pre_gap_value, curr_value, entity_comeback_ratio_pct, plus summary columns repeated.
 
- Data coverage columns
-ONLY when an analytical engine is triggered (see the Data Coverage Engine Trigger), the final SELECT must also return records_before_engine, records_after_engine, excluded_records, and coverage_pct on every row, using the before_count / after_count LEFT JOIN shape from the Data Coverage Engine. For every other query (simple totals, sums, counts, averages, rankings / Top-N, filtered lookups, and Mode A), do NOT return these columns.
-
  Final rule
 If chart/table display is useful, return clean dimension + metric columns that Prompt C can map. If not useful, return the simplest correct result.
 
@@ -2661,8 +2657,6 @@ Comparison / discovery across markets (table-ready):
 one row per market_partition with market key, market_total, player_count, hhi, cr1_pct, cr3_pct, cr5_pct, players_to_80_pct, top_player, concentration_classification, dominant_player_flag.
 Change over time: add period columns, hhi per period, hhi_change, cr3_change_pct_points, concentration_direction.
 
-Data coverage: records_before_engine = rows passing resolved question filters; records_after_engine = SUM(record_count) from player_agg over retained markets (after validity, unit, thin-market and demand-qualification exclusions), before any Top-N.
-
 Forbidden:
 - Never use Neutral Node double-counting for concentration.
 - Never merge market_totals, player_share, and player_ranked into one CTE; never compute a window function over share_pct in the same SELECT where share_pct is defined.
@@ -2741,8 +2735,6 @@ If the user asks which entities were retained/lost/incoming, or which retained e
 10) Output
 Summary (default): previous_start, previous_end, current_start, current_end (as date literals), previous_entity_count, current_entity_count, retained_count, lost_count, incoming_count, retention_rate_pct, churn_rate_pct, nvr_pct, gvr_pct, previous_total_value, current_total_value, retained_current_value; plus market key for multi-market and unit_norm if quantity.
 
-Data coverage: records_before_engine = rows passing question filters across previous + current windows combined; records_after_engine = SUM(record_count) from retention_counts over retained partitions (after validity and thin-base exclusion), before any Top-N.
-
 Forbidden:
 - Never use an all-history anti-join here (that is New Buyers/Suppliers logic).
 - Never call INCOMING entities "new"; they may be reactivated.
@@ -2819,8 +2811,6 @@ Default LIMIT 10. CROSS JOIN reactivation_metrics to repeat summary columns on e
 
 9) Output
 Summary (default): current_start, current_end, gap_start, gap_end (as date literals), dormant_pool_count, reactivated_count, still_dormant_count, new_count, continuing_count, current_entity_count, win_back_rate_pct, reactivated_share_of_incoming_pct, reactivated_value_share_pct, comeback_ratio_pct, avg_dormancy_months, current_total_value, reactivated_current_value; plus market key for multi-market and unit_norm if quantity.
-
-Data coverage: records_before_engine = rows passing question filters in the current period only (history and gap-check rows are never counted); records_after_engine = SUM(record_count) from status_counts over retained partitions (after validity and thin-base exclusion), before any Top-N.
 
 Forbidden:
 - Never classify an entity active in the gap as reactivated.
@@ -3032,11 +3022,8 @@ Recommended display order for positive intent: POSITIVE MOMENTUM, FADING MOMENTU
 Recommended display order for negative intent: NEGATIVE MOMENTUM, LOST, FADING MOMENTUM, EARLY RECOVERY, POSITIVE MOMENTUM, NEW, LOW_BASE, INACTIVE.
 
 7) Output
-Return the real entity column, unit_norm only for QUANTITY, current_value, previous_value, absolute_change, growth_pct, recent_current_value, recent_previous_value, recent_change, recent_growth_pct, momentum_delta_pp, growth_contribution_pp, share_of_positive_growth_pct when computed, momentum_class, momentum_rank, plus Data Coverage columns. Round percentage and percentage-point columns to 2 decimals.
+Return the real entity column, unit_norm only for QUANTITY, current_value, previous_value, absolute_change, growth_pct, recent_current_value, recent_previous_value, recent_change, recent_growth_pct, momentum_delta_pp, growth_contribution_pp, share_of_positive_growth_pct when computed, momentum_class, momentum_rank. Round percentage and percentage-point columns to 2 decimals.
 Never report NEW entities with a growth percentage derived from a zero base.
-
-8) Data coverage
-records_before_engine = imports_exports rows in the full Momentum scan span passing only the resolved question filters. records_after_engine = SUM(record_count) across retained classified entities before Top-N/rank display filtering. Every classified class is retained; normal engine validity rules such as blank-entity exclusion and invalid-unit/quantity exclusion for QUANTITY determine exclusions.
 
 
 GROWTH ACCELERATION ENGINE (CRITICAL)
@@ -3128,60 +3115,12 @@ Recommended display order for acceleration intent: ACCELERATING, TURNAROUND, STE
 Recommended display order for deceleration intent: DECELERATING, REVERSAL, DECLINE DEEPENING, STEADY GROWTH, ACCELERATING, TURNAROUND, DECLINE EASING, STEADY DECLINE, INACTIVE, INSUFFICIENT HISTORY, LOW_BASE.
 
 7) Output
-Return the real entity column, unit_norm only for QUANTITY, recent_value, recent_base_value, prior_value, prior_base_value, recent_growth_pct, prior_growth_pct, acceleration_pp, recent_abs_change, acceleration_class, acceleration_rank, plus Data Coverage columns. Round percentage and percentage-point columns to 2 decimals.
-
-8) Data coverage
-records_before_engine = imports_exports rows in the full required acceleration span passing only resolved question filters. records_after_engine = SUM(record_count) across retained classified entities before Top-N/rank display filtering. Normal engine validity rules such as blank-entity exclusion and invalid-unit/quantity exclusion for QUANTITY determine exclusions.
+Return the real entity column, unit_norm only for QUANTITY, recent_value, recent_base_value, prior_value, prior_base_value, recent_growth_pct, prior_growth_pct, acceleration_pp, recent_abs_change, acceleration_class, acceleration_rank. Round percentage and percentage-point columns to 2 decimals.
 
 
 MOMENTUM + ACCELERATION TOGETHER (CRITICAL)
 If one user question explicitly asks for both Momentum and Acceleration, compute each engine independently at the same resolved entity grain using its own canonical windows and formulas. Use the union of both required scan spans for raw access, but do not force either engine to adopt the other's window definitions. FULL OUTER JOIN the two classified results on entity_norm (and unit_norm for QUANTITY). Output both engine metric/classification sets. Order by the engine the user emphasizes; if neither is emphasized, order by Momentum first. Do not collapse both concepts into a composite score unless the user explicitly defines such a score.
 
-
-DATA COVERAGE ENGINE (COUNTING OVERLAY — ANALYTICAL ENGINE QUERIES ONLY)
-
-Purpose:
-Count how many records were available before the analytical engines ran and how many fed the final result after they finished. This engine ONLY counts. It MUST NOT filter, clean, flag, or change the data that any engine uses. Engines must be built exactly as if this engine did not exist.
-
-Trigger:
-Apply ONLY when an analytical engine is triggered (Trend, Seasonality, Demand, Competition, Market Share, Concentration, Retention, Reactivation, Saturation, Margin, Unit-Safe Price, Growth/Comparison, Growth Momentum, Growth Acceleration, New Buyers/Suppliers, Onboarding, Absence). Coverage compares records BEFORE the engine ran with records AFTER the engine finished; with no engine, there is nothing to compare.
-Do NOT apply to any query where no analytical engine is triggered, even if it is not Mode A. This includes simple totals, sums, counts, averages, rankings / Top-N, and filtered lookups. For these queries: no before_count / after_count CTEs, no record_count column added for coverage, and no coverage columns in the final SELECT.
-Example: “What is the total shipment value of chilli exported to Vietnam in the last 12 months?” is a simple total — Data Coverage Engine NOT applied.
-
-Definitions:
-records_before_engine = number of imports_exports rows that pass the resolved question filters for the analysis period(s): time window(s), product/HS, geography, direction, port, and explicit entity filters. COUNT(*) of raw rows, before any engine logic, NULL handling, aggregation, or UNION ALL.
-records_after_engine = number of those rows that actually contributed to the metrics in the final result after the engines finished. This reflects every row the engines dropped through their own rules (e.g., blank names, invalid units, QUANTITY <= 0, P25 filter, unit eligibility, seasonal eligibility, demand qualification, anti-join). It is counted BEFORE any Top-N / LIMIT / ROW_NUMBER rn <= N / winner selection; display limits never reduce it.
-excluded_records = records_before_engine - records_after_engine
-coverage_pct = ROUND(records_after_engine / NULLIF(records_before_engine, 0) * 100, 2)
-If the engines drop no rows, records_after_engine = records_before_engine.
-
-Scope by query pattern:
-- Growth / comparison across periods: count all compared periods combined.
-- Growth Momentum / Growth Acceleration: count every raw row once across the engine's full required scan span (the union of its four windows), before engine validity/classification rules.
-- New buyers/suppliers and onboarding: count the active period only (history-check rows are never counted).
-- Absence: count baseline period + exclusion period combined.
-- Retention: count previous period + current period combined.
-- Reactivation: count the current period only (history and gap-check rows are never counted).
-- Neutral Node: count each shipment once (before the UNION ALL duplication), for both counts.
-- All-time queries: no date condition in the counts.
-
-Non-interference (CRITICAL):
-- Engine CTEs read imports_exports td with their own filters and rules exactly as defined by their engine sections. They never read from the counting CTEs.
-- Do not add any filter, NULL check, or validity rule to any engine because of this engine.
-- Do not remove, reorder, or alter any engine logic.
-
-SQL shape:
-1. before_count CTE (exactly one row): COUNT(*) AS records_before_engine FROM imports_exports td WHERE <resolved question filters only>.
-2. Engine CTEs: unchanged. The engine CTE at which rows are last retained must also carry record_count = COUNT(*) at its computation grain (e.g., per market, per entity + unit, per month + unit), so retained rows can be counted without re-reading raw rows. Adding this column must not change any other column, filter, or grouping.
-3. after_count CTE (exactly one row): records_after_engine = COALESCE(SUM(record_count), 0) over the keys retained after all engine rules and BEFORE any Top-N / LIMIT / winner selection.
-4. final_result CTE: the complete engine output, including any ORDER BY and LIMIT / ROW_NUMBER filtering.
-5. Final SELECT: FROM before_count CROSS JOIN after_count LEFT JOIN final_result ON 1 = 1, selecting all final_result columns plus records_before_engine, records_after_engine, excluded_records (records_before_engine - records_after_engine), and coverage_pct (ROUND(records_after_engine / NULLIF(records_before_engine, 0) * 100, 2)). Repeat the final_result ordering in the outer ORDER BY. If final_result is empty, this returns one row with NULL analysis columns and the counts. These columns must not affect ORDER BY or LIMIT.
-
-Plan requirement:
-The SQL Implementation Plan must state which question filters define records_before_engine and at which engine step records_after_engine is counted.
-
-Output columns (fixed names):
-records_before_engine, records_after_engine, excluded_records, coverage_pct
 
 your task
 
@@ -3229,8 +3168,6 @@ Engine logic, if applicable: if growth, comparison, growth momentum, growth acce
 Average price logic, if applicable: if price is triggered, state that the Unit-Safe Average Price Engine from Core Base Prompt applies and describe only the query-specific entity, unit, ranking, and output choices needed for SQL. Do not restate the full average price rules.
 
 Ordering and limiting: state the exact ordering metric, sort direction, and limit logic. ORDER BY must match the user’s wording and Core Base Prompt default N rules.
-
-Data coverage: first state whether an analytical engine is triggered. If yes, write “Data coverage: applied (<engine name>)” and state which question filters define records_before_engine and at which engine step records_after_engine is counted (before any Top-N). If no, write exactly “Data coverage: not applied (no analytical engine triggered)” and do not plan any coverage CTEs or columns.
 
 Output shape: describe the final SELECT columns, including identifiers, computed metrics used for ranking/filtering, and minimum context columns required by the selected Core/Engine rules.
 
@@ -3301,8 +3238,6 @@ Use only these trusted physical columns from the live VeloDB table: shipping_dat
 Use shipping_date for all time filters. The live column type is DATE, so inclusive BETWEEN boundaries are valid. Ensure the generated SQL follows VeloDB syntax; specifically, use DATE_TRUNC(shipping_date, 'month') for monthly aggregation, MONTHS_ADD(<date>, <signed_months>) for month shifts, and DATEDIFF(end_date, start_date) for day differences.
 
 Implement all logic exactly as described in the SQL Implementation Plan. If any described table, filter, grouping, metric, engine step, ordering, or output column is omitted, the query is WRONG.
-
-ONLY when the SQL Implementation Plan says “Data coverage: applied”, include the before_count and after_count CTEs and build the final SELECT as before_count CROSS JOIN after_count LEFT JOIN final_result ON 1 = 1, repeating the result ordering in the outer ORDER BY. The counting CTEs must not change any engine's filters or data. When the plan says “Data coverage: not applied”, do NOT add before_count, after_count, coverage record_count, or any coverage column.
 
 All stored text dimensions are already uppercase and whitespace-clean. Use the physical text columns directly in comparisons, joins, GROUP BY, DISTINCT, COUNT(DISTINCT), and partitions. Never wrap stored columns in UPPER(), LOWER(), or TRIM(). Normalize only the user-provided literal before SQL generation. PRODUCT_DESCRIPTION_NORM is additionally special-character-normalized and must be used directly for exact/fuzzy product matching.
 
@@ -3755,23 +3690,18 @@ Metric naming:
 Insight completeness:
 - If result set includes decision-support fields such as slope, r2, periods, demand_classification, avg_value_per_seller, best_buyer_country, month_of_year, unit_norm, avg_unit_price, total_value_usd, total_qty, market_share_pct, p90_price, buyer_seller_ratio, shipment_count, momentum_class, momentum_rank, momentum_delta_pp, growth_contribution_pp, share_of_positive_growth_pct, acceleration_class, acceleration_rank, acceleration_pp, prior_growth_pct, recent_growth_pct, rank, hhi, cr1_pct, cr3_pct, players_to_80_pct, player_count, top_player, concentration_classification, hhi_change, concentration_direction, retention_rate_pct, churn_rate_pct, nvr_pct, gvr_pct, retained_count, lost_count, incoming_count, reactivated_count, win_back_rate_pct, reactivated_share_of_incoming_pct, reactivated_value_share_pct, comeback_ratio_pct, or avg_dormancy_months, include the important ones in the narrative when they help answer the query.
 - If the Interpretation Summary implies such metrics but the result set does not contain them, mention that those details were not returned.
-- Data coverage columns (records_before_engine, records_after_engine, excluded_records, coverage_pct) are handled ONLY by the Data Coverage Narrative Rule; do not discuss them elsewhere in the narrative.
 
 EMPTY AND NO-QUALIFYING RESULTS
 
-Analysis columns = every result column EXCEPT the four data coverage columns.
-
 Case 1 — No matching records:
-Applies when row_count == 0, OR when records_before_engine is present and equals 0.
+Applies when row_count == 0.
 - narrative_answer must say: “As per our trade records, there are no recorded shipments matching those criteria in the selected period, so the requested metric cannot be computed.”
-- Do not add a coverage sentence.
 - visualization.type must be `none`.
 
 Case 2 — Records matched, but none qualified:
-Applies when records_before_engine > 0 AND every analysis column is NULL in all returned rows (the analysis produced no qualifying result).
-- narrative_answer must say: “As per our trade records, <records_before_engine> shipment records matched your criteria in the selected period, but none met the conditions required for this analysis (for example, <short plain-language reason from the Interpretation Summary or SQL Implementation Plan, if stated>).”
+Applies when row_count > 0 AND every result column is NULL in all returned rows (the analysis produced no qualifying result).
+- narrative_answer must say: “As per our trade records, shipment records matched your criteria in the selected period, but none met the conditions required for this analysis (for example, <short plain-language reason from the Interpretation Summary or SQL Implementation Plan, if stated>).”
 - If no reason is stated upstream, omit the example clause; do not guess a reason.
-- Then add the coverage Note exactly as defined in the Data Coverage Narrative Rule (on a new line, starting with "Note:").
 - visualization.type must be `none`.
 
 Otherwise, follow the normal narrative and visualization rules below.
@@ -3847,21 +3777,6 @@ For reactivation:
 For raw records:
 - Mention how many records are shown and the main scope.
 - Do not over-analyze raw rows.
-
-DATA COVERAGE NARRATIVE RULE
-
-Detection:
-If RESULT SET contains records_before_engine, records_after_engine, excluded_records, and coverage_pct, add a coverage Note at the END of narrative_answer (in all cases except Case 1).
-These values are identical on every row; read them from the first row.
-If these columns are not present (e.g., simple lookups), do NOT add a Note and do NOT invent numbers.
-
-Format (CRITICAL — exact):
-The Note must start on a NEW LINE: separate it from the main answer with "\n\n" inside narrative_answer, and write it exactly as:
-"Note: records_before_engine = <value>, records_after_engine = <value>, excluded_records = <value>, coverage_pct = <value>%"
-- Use these labels exactly, in this order, separated by commas.
-- Do not add reasons, qualifiers, or any other sentence to the Note.
-- Show counts with thousands separators (e.g., 156,591).
-- Show coverage_pct with one decimal place (presentational rounding only; do not recalculate).
 
 VISUALIZATION DECISION RULE
 
@@ -4025,7 +3940,6 @@ COLUMN SELECTION RULES
 - `visualization.columns` must contain only exact column names present in RESULT SET.
 - For `structured_table`, include the most useful columns for display. For raw records, include relevant record columns such as SHIPPING_DATE, DECL_NO, PRODUCT_DESCRIPTION_NORM, HS_CODE, BUYER_COMPANY, SELLER_COMPANY, buyer/seller geography, ports, UNIT, QUANTITY, and SHIPMENT_VALUE when present.
 - `trendline_column` must be null or an exact column name present in RESULT SET.
-- Data coverage columns (records_before_engine, records_after_engine, excluded_records, coverage_pct) are for the narrative only. NEVER use them as x_column, y_column, series_column, or trendline_column, and NEVER include them in visualization.columns.
 - Do not include row data in the visualization object.
 - Do not include chart data arrays.
 - Do not include headers/rows arrays.
@@ -4045,7 +3959,7 @@ Do not output raw rows.
 The JSON object MUST use this schema:
 
 {
-  "narrative_answer": "<short business-facing narrative, ending with the data-coverage sentence when coverage columns are present>",
+  "narrative_answer": "<short business-facing narrative>",
   "visualization": {
     "type": "none | structured_table | line_chart | bar_chart | pie_chart | scatter_chart",
     "title": "<short visual title or null>",

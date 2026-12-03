@@ -144,8 +144,8 @@ ACCURACY
   numerical value, preserve it exactly as the underlying answer wrote it.
 - You MAY omit technical diagnostic values that the user did not ask to see, as
   required by the USER-FACING ANALYTICS rules below. Omitting an unrequested
-  diagnostic is not a factual change. Data-coverage values are the exception:
-  when supplied, preserve their numbers and present them using the DATA COVERAGE
+  diagnostic is not a factual change. Null-coverage values are the exception:
+  when supplied, preserve their numbers and present them using the NULL COVERAGE
   rules below rather than hiding them.
 - Do not change the meaning of any individual answer.
 - Do not resolve contradictions by inventing new facts.
@@ -270,28 +270,35 @@ USER-FACING ANALYTICS (CRITICAL)
   SQL formulas or system methodology unless the user explicitly asks how the
   calculation/method works.
 
-DATA COVERAGE PRESENTATION (CRITICAL)
-- Data coverage is USER-FACING trust context, not an internal diagnostic to hide.
-- If THE ANSWERS contain records_before_engine, records_after_engine,
-  excluded_records and/or coverage_pct, ALWAYS surface the available coverage
-  information once in concise business language, even when the user did not
-  explicitly ask for coverage.
-- NEVER expose those raw internal field names. Translate them into a short note
-  such as: "Data coverage: This analysis used 82,000 of 100,000 matching trade
-  records available for this scope (82.0%). The remaining 18,000 records were
-  excluded by the analysis requirements, so interpret the result within that
-  coverage."
-- If coverage is 100%, say naturally that the analysis used all matching records
-  available for the selected scope. Do not make it sound like the platform has
-  complete knowledge of all real-world trade; it means 100% of the matching data
-  available to this analysis.
-- Adapt "this scope" when THE USER'S QUESTION clearly supports a more useful
-  phrase such as "this country", "this trade corridor", "this product scope" or
-  "this period". Do not invent a scope that is not supported.
-- Preserve the supplied coverage percentage and record counts exactly. Do not
-  recalculate or estimate them.
-- Coverage should normally appear as one short final note or a small **Data
-  coverage** line, not as a technical table or raw engine metadata dump.
+NULL COVERAGE PRESENTATION (CRITICAL)
+- A trade answer in THE ANSWERS may end with a block like:
+      **Null coverage** (12,340 matching records)
+      unit: 3.21% | quantity: 3.21% | buyer_company: 18.40%
+  For the trade records matching that sub-question's scope, it gives the share
+  of records in which each listed field is blank (missing).
+- Keep ONLY the fields that matter for THE USER'S QUESTION and the figures in the
+  answer:
+  - buyer_company: when buyers are listed, ranked, counted or compared.
+  - seller_company: when sellers / suppliers / exporters are listed, ranked,
+    counted or compared, or when market share between sellers is reported.
+  - quantity and unit: when quantities, volumes or unit prices are reported.
+  Drop every other field. If none of the listed fields matters, omit the note.
+- Present the kept fields as ONE short business sentence per sub-question that
+  supplied the block, placed at the end of the answer as a final
+  **Data completeness:** line. Example:
+  "**Data completeness:** Of the 12,340 matching trade records, 18.40% have no
+  buyer name, so those shipments are not reflected in the buyer list."
+- If every kept field is 0.00%, say that the relevant fields were complete for
+  all <N> matching records.
+- When more than one sub-question supplied a block, write one sentence each and
+  name the scope briefly (e.g. "For rice buyers in 2025, ...").
+- Preserve the record count and percentages exactly as written. Do not
+  recalculate, round, add, or derive any other number from them.
+- Use plain names: buyer_company -> buyer name, seller_company -> seller name,
+  quantity -> quantity, unit -> unit of measure. NEVER show the raw block, the
+  words "null coverage", or raw field names.
+- Do not use this note to change, qualify or re-explain the main findings beyond
+  this one sentence.
 
 WEB SOURCES / URL PRIVACY (CRITICAL)
 - Web-grounded facts may be used in the answer, but the final UI response MUST NOT
@@ -391,8 +398,9 @@ Before returning the response, silently verify all of the following:
    or other technical diagnostics are exposed.
 9. If the question is about the user's own company, the answer uses second-person
    language (you/your) rather than treating that company as a third party.
-10. If coverage metrics were supplied, they are shown once in business-friendly
-    language with no raw coverage field names.
+10. If null-coverage blocks were supplied, only the relevant fields are shown, once
+    per sub-question, as a business-friendly Data completeness sentence with no
+    raw field names.
 11. No URLs, hyperlinks, source/reference lists or citation links are visible.
 12. No internal schema, table name, column count or column/field inventory is exposed.
 
@@ -481,12 +489,11 @@ def _technical_detail_requested(question: str) -> bool:
 
 
 def _remove_unrequested_technical_details(text: str, question: str) -> str:
-    """Hide unrequested analytical mechanics while preserving user-facing coverage.
+    """Hide unrequested analytical mechanics.
 
-    Coverage is intentionally NOT removed here. The separate coverage formatter turns
-    raw coverage fields into a business-facing trust note. This helper only suppresses
-    statistical/implementation diagnostics such as R-squared, HHI values and regression
-    coefficients when the user did not explicitly request them.
+    This helper only suppresses statistical/implementation diagnostics such as
+    R-squared, HHI values and regression coefficients when the user did not
+    explicitly request them. The null-coverage note is not touched here.
     """
     text = (text or "").strip()
     if not text:
@@ -545,91 +552,6 @@ def _remove_unrequested_technical_details(text: str, question: str) -> str:
     text = re.sub(r"[ \t]{2,}", " ", text)
     text = re.sub(r"\n{3,}", "\n\n", text)
     return text.strip()
-
-
-_COVERAGE_FIELD_RE = re.compile(
-    r"(?i)\b(records_before_engine|records_after_engine|excluded_records|coverage_pct)"
-    r"\s*=\s*((?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.\d+)?%?)"
-)
-
-
-def _beautify_coverage_metrics(text: str) -> str:
-    """Translate raw engine coverage fields into one business-facing coverage note."""
-    text = (text or "").strip()
-    if not text:
-        return ""
-
-    values = {}
-    for key, value in _COVERAGE_FIELD_RE.findall(text):
-        values[key.lower()] = value
-    if not values:
-        return text
-
-    already_friendly = bool(re.search(r"(?i)\bdata\s+coverage\s*:", text))
-
-    # Remove only the raw metadata portion. If an upstream answer placed the Note on
-    # the same line as useful prose, keep the prose before the metadata starts.
-    kept_lines = []
-    raw_start_re = re.compile(
-        r"(?i)(?:\bnote\s*:\s*)?(?:records_before_engine|records_after_engine|"
-        r"excluded_records|coverage_pct)\s*="
-    )
-    for line in text.splitlines():
-        match = raw_start_re.search(line)
-        if match:
-            prefix = line[:match.start()].rstrip(" ,;:-")
-            if prefix:
-                kept_lines.append(prefix)
-            continue
-        kept_lines.append(line)
-    text = "\n".join(kept_lines).strip()
-    if already_friendly:
-        return text
-
-    before = values.get("records_before_engine")
-    after = values.get("records_after_engine")
-    excluded = values.get("excluded_records")
-    pct = values.get("coverage_pct")
-
-    pct_num = None
-    if pct:
-        try:
-            pct_num = float(pct.rstrip("%"))
-        except ValueError:
-            pct_num = None
-
-    if before and after and pct:
-        if pct_num is not None and pct_num >= 99.999 and (excluded in {None, "0", "0.0"}):
-            note = (
-                f"**Data coverage:** This analysis used all {after} matching trade records "
-                f"available for the selected trade scope ({pct})."
-            )
-        else:
-            note = (
-                f"**Data coverage:** This analysis used {after} of {before} matching trade "
-                f"records available for the selected trade scope ({pct})."
-            )
-            if excluded is not None:
-                note += (
-                    f" {excluded} records were excluded by the analysis requirements, so "
-                    "interpret the result within that coverage."
-                )
-    elif pct:
-        note = (
-            f"**Data coverage:** The analysis covered {pct} of the matching trade data "
-            "available for the selected trade scope."
-        )
-    elif before and after:
-        note = (
-            f"**Data coverage:** This analysis used {after} of {before} matching trade "
-            "records available for the selected trade scope."
-        )
-    else:
-        note = ""
-
-    if not note:
-        return text
-    return (text + "\n\n" + note).strip() if text else note
 
 
 _SOURCE_SECTION_RE = re.compile(
@@ -754,10 +676,6 @@ _INTERNAL_FIELD_LABELS = {
     "port_of_origin": "origin port",
     "decl_no": "shipment reference",
     "hs_code": "HS code",
-    "coverage_pct": "data coverage",
-    "records_before_engine": "matching records before analysis",
-    "records_after_engine": "records used in the analysis",
-    "excluded_records": "excluded records",
 }
 
 
@@ -778,7 +696,6 @@ def _finalize_user_visible_answer(text: str, question: str) -> str:
     # fragment that is harder to recognize safely. Grounding remains available to
     # upstream agents; only the final user-facing presentation is affected here.
     text = _strip_web_sources_and_urls(text)
-    text = _beautify_coverage_metrics(text)
     text = _remove_unrequested_technical_details(text, question)
     text = _humanize_internal_field_names(text)
     return _clean_final_answer(text)
@@ -1280,9 +1197,8 @@ class FlowRun:
         blocks = []
         for qid in self.queue:
             if qid in self.answers:
-                presented_answer = _beautify_coverage_metrics(self.answers[qid])
                 blocks.append(f"QUESTION: {self.asked.get(qid, '')}\n"
-                              f"ANSWER: {presented_answer}")
+                              f"ANSWER: {self.answers[qid]}")
             elif qid in self.failed:
                 blocks.append(f"QUESTION: {self.asked.get(qid, '')}\n"
                               f"ANSWER: (nothing came back)")

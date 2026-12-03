@@ -233,6 +233,7 @@ def apply_sql_dialect(prompt: str) -> str:
 from text2sql.session_store import STORE as SESSION_STORE, SessionBusy
 from text2sql import hs_resolver
 from text2sql.velodb_sql_optimizer import optimize_velodb_sql
+from text2sql.null_coverage import run_null_coverage
 
 # =========================================================
 # REQUEST MODELS
@@ -1978,11 +1979,20 @@ def execute_prompt_pipeline(final_query_text: str) -> Dict[str, Any]:
                         narrative = "There are no recorded shipments matching those criteria in the selected period, so the requested metric cannot be computed."
                     else:
                         narrative = f"The query returned {len(rows)} row{'s' if len(rows) != 1 else ''}."
+                # Null coverage (text2sql only; the thinking layer has its own pipeline).
+                # Runs on the original SQL; skipped silently on no filters / error / timeout.
+                # The note is NOT added to the narrative / Prompt C / history; it is
+                # returned separately and attached to the answer message only.
+                null_cov = run_null_coverage(sql_to_run)
+                dbg("NULL COVERAGE SQL", null_cov.get("sql") or f"skipped: {null_cov.get('skipped_reason')}")
+                dbg("NULL COVERAGE NOTE", null_cov.get("note") or "-")
                 dbg("FINAL JSON", {"narrative": narrative, "visualization": visualization})
                 dbg("ANSWER", narrative)
                 return {
                     "stage": "success",
                     "narrative": narrative,
+                    "null_coverage": {k: v for k, v in null_cov.items() if k != "note"},
+                    "null_coverage_note": null_cov.get("note") or "",
                     "visualization": visualization,
                     "sql": sql_to_run,
                     "rows": rows,
@@ -2564,6 +2574,7 @@ def _confirm_impl(session_id: str, session: Dict[str, Any], decision: str):
         "rows_preview": (result.get("rows") or [])[:RESULT_ROWS_TRACE_LIMIT],
         "rows": (result.get("rows") or [])[:RESULT_ROWS_TRACE_LIMIT],
         "visualization": result.get("visualization") or default_visualization(result.get("rows") or [], result.get("cols") or []),
+        "null_coverage": result.get("null_coverage") or {},
         "meta": {
             "stage": result.get("stage"),
             "product_scope_resolver": pending_scope_resolver_trace,
@@ -2600,7 +2611,10 @@ def _confirm_impl(session_id: str, session: Dict[str, Any], decision: str):
     )
 
     followups = generate_post_execution_followups(session)
-    messages = [msg_answer(narrative, data=trace)]
+    # Null coverage note: appended to the answer text only (not to history / Prompt C).
+    null_note = (result.get("null_coverage_note") or "").strip()
+    shown = f"{narrative}\n\n{null_note}" if null_note else narrative
+    messages = [msg_answer(shown, data=trace)]
     if followups:
         messages.append(msg_followup(followups, title="Follow-up questions:"))
     return {"session_id": session_id, "state": session["state"], "messages": messages}
