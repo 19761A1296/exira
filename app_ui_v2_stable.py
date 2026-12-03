@@ -56,6 +56,7 @@ from trade_decision.trade_mini_connector import execute_trade_parent
 from thinking_layer.src.thinking_master import run as thinking_run
 from currency.currency_resolver import (
     resolve_currency_context,
+    resolve_request_currency_context,
     rewrite_query_to_usd,
     convert_engine_response_for_user,
     convert_result_for_user,
@@ -3161,7 +3162,15 @@ def start_flow(text: str, sent: str, memory: dict):
     # Trade Decision Layer. It runs only when this request actually contains
     # at least one TRADE node. One frozen rate is shared by the whole request.
     has_trade = any((n.get("route") or "TRADE") == "TRADE" for n in flow.get("questions", []))
-    currency_ctx = resolve_currency_context(text or sent, memory) if has_trade else {"active": False, "status": "no_conversion"}
+    currency_ctx = (
+        resolve_request_currency_context(
+            current_message=text,
+            resolved_query=sent,
+            memory=memory,
+        )
+        if has_trade
+        else {"active": False, "status": "no_conversion"}
+    )
     S.currency_context = currency_ctx
     if currency_ctx.get("status") in {"ambiguous", "error"}:
         detail = currency_ctx.get("ambiguity") or currency_ctx.get("reason") or "Currency could not be resolved safely."

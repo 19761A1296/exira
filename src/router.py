@@ -21,6 +21,7 @@ from thinking_layer.src.thinking_master import run as thinking_run
 from database import info_database as db
 from currency.currency_resolver import (
     resolve_currency_context,
+    resolve_request_currency_context,
     rewrite_query_to_usd,
     convert_engine_response_for_user,
     convert_result_for_user,
@@ -976,7 +977,7 @@ def begin_session(old_session_memory: str = "", user_product_info: str = "",
 
 
 
-    def run_flow(question: str) -> str:
+    def run_flow(question: str, current_message: str | None = None) -> str:
         """
         Build, classify, apply the Trade Decision Layer, then walk the flow.
 
@@ -992,7 +993,15 @@ def begin_session(old_session_memory: str = "", user_product_info: str = "",
         )
 
         has_trade = any((n.get("route") or "TRADE") == "TRADE" for n in flow.get("questions", []))
-        currency_ctx = resolve_currency_context(question, state["memory"]) if has_trade else {"active": False, "status": "no_conversion"}
+        currency_ctx = (
+            resolve_request_currency_context(
+                current_message=current_message or question,
+                resolved_query=question,
+                memory=state["memory"],
+            )
+            if has_trade
+            else {"active": False, "status": "no_conversion"}
+        )
         state["currency_context"] = currency_ctx
         if currency_ctx.get("status") in {"ambiguous", "error"}:
             detail = currency_ctx.get("ambiguity") or currency_ctx.get("reason") or "Currency could not be resolved safely."
@@ -1091,7 +1100,7 @@ def begin_session(old_session_memory: str = "", user_product_info: str = "",
                 # Suggested questions are already standalone, but they must still
                 # pass through Flow Builder -> Classifier -> Decision Layer.
                 sent = text
-                answer = run_flow(sent)
+                answer = run_flow(sent, current_message=text)
 
                 if state["selecting"]:
                     if answer:
@@ -1170,7 +1179,7 @@ def begin_session(old_session_memory: str = "", user_product_info: str = "",
 
                 else:
 
-                    answer = run_flow(sent)
+                    answer = run_flow(sent, current_message=text)
 
                     if state["selecting"]:
 

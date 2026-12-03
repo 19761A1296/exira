@@ -36,8 +36,6 @@ _CURRENCY_HINT_RE = re.compile(
     r"zloty|forints?|lei|leu|lev|taka|kip|manat|tenge|som|dram|lari|hryvnia|pula|quetzal|cordoba|"
     r"gourde|birr|kwacha|kwanza|metical|dalasi|leone|lilangeni|nakfa|ouguiya|ariary|florin|balboa|"
     r"paanga|tala|vatu|pataca|riel|guarani|boliviano|sol)\b"
-    r"|\b[A-Za-z]{3}\b\s*[-+]?\d[\d,]*(?:\.\d+)?"
-    r"|[-+]?\d[\d,]*(?:\.\d+)?\s*\b[A-Za-z]{3}\b"
     r")"
 )
 
@@ -61,6 +59,57 @@ _STATIC_ALIASES = {
     "LKR": ["LKR", "SRI LANKAN RUPEE", "SRI LANKAN RUPEES"],
     "NPR": ["NPR", "NEPALESE RUPEE", "NEPALESE RUPEES"],
 }
+
+
+# The current user turn has absolute precedence for currency selection.
+# A bare $ / USD / dollar request is deterministic: the DB already executes in USD,
+# so no FX lookup or presentation conversion is needed.
+_USD_SIGNAL_RE = re.compile(
+    r"(?ix)(?:US\$|\$|\bUSD\b|\bUS\s+DOLLARS?\b|\bDOLLARS?\b)"
+)
+
+
+def _has_currency_hint(text: str) -> bool:
+    return bool(_CURRENCY_HINT_RE.search(str(text or "")))
+
+
+def _is_explicit_usd_only(text: str) -> bool:
+    """True when this text explicitly uses USD and no other currency hint."""
+    raw = str(text or "")
+    if not _USD_SIGNAL_RE.search(raw):
+        return False
+    scrubbed = _USD_SIGNAL_RE.sub(" ", raw)
+    return not _CURRENCY_HINT_RE.search(scrubbed)
+
+
+def resolve_request_currency_context(
+    current_message: str,
+    resolved_query: str = "",
+    memory: Dict[str, Any] | None = None,
+) -> Dict[str, Any]:
+    """Resolve currency with CURRENT USER TURN precedence.
+
+    If the current user message explicitly contains a currency, use only that turn
+    to select presentation currency. Analyzer-added historical wording must never
+    override an explicit currency in the current turn. If the current turn has no
+    currency, fall back to the self-contained resolved query so a refinement like
+    'make it 600/kg' can legitimately inherit the prior currency.
+    """
+    current = str(current_message or "").strip()
+    resolved = str(resolved_query or "").strip()
+
+    if _has_currency_hint(current):
+        source = current
+        origin = "CURRENT_USER_MESSAGE"
+    else:
+        source = resolved or current
+        origin = "RESOLVED_QUERY_FALLBACK" if resolved else "CURRENT_USER_MESSAGE"
+
+    ctx = resolve_currency_context(source, memory)
+    if isinstance(ctx, dict):
+        ctx = dict(ctx)
+        ctx["currency_source_origin"] = origin
+    return ctx
 
 
 def _inactive(reason: str = "No non-USD currency conversion requested.") -> Dict[str, Any]:
@@ -218,6 +267,11 @@ def resolve_currency_context(text: str, memory: Dict[str, Any] | None = None) ->
     raw = (text or "").strip()
     if not raw or not _CURRENCY_HINT_RE.search(raw):
         return _inactive()
+
+    # USD is already the database currency. Explicit USD-only requests must not
+    # inherit or reactivate a non-USD presentation currency from an earlier turn.
+    if _is_explicit_usd_only(raw):
+        return _inactive("Current currency request is USD; no conversion required.")
 
     try:
         data = _call_sonar(_resolver_prompt(raw, memory))
@@ -599,6 +653,7 @@ def currency_trace(context: Dict[str, Any] | None) -> Dict[str, Any]:
         "provider": context.get("provider"),
         "resolved_at": context.get("resolved_at"),
         "reason": context.get("reason"),
+        "currency_source_origin": context.get("currency_source_origin"),
         "currencies": [
             {
                 "iso": c.get("iso"),
