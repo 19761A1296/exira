@@ -570,6 +570,7 @@ def new_session_state() -> Dict[str, Any]:
             "hs_code": None,
             "pending_query_text": None,
             "pending_clarification": None,
+            "pending_clarification_query": None,
             "pending_product_term": None,
             "pending_product_terms": [],
             "pending_hs_code": None,
@@ -1423,6 +1424,7 @@ def build_trade_agent_prompt(session: Dict[str, Any], normalized_message: str) -
             "pending_domain_disambiguation": session["active_focus"].get("pending_domain_disambiguation"),
             "pending_query_text": session["active_focus"].get("pending_query_text"),
             "pending_clarification": session["active_focus"].get("pending_clarification"),
+            "pending_clarification_query": session["active_focus"].get("pending_clarification_query"),
             "pending_product_term": session["active_focus"].get("pending_product_term"),
             "pending_product_terms": session["active_focus"].get("pending_product_terms", []),
         },
@@ -1492,6 +1494,115 @@ def safe_call_trade_agent(session: Dict[str, Any], normalized_message: str) -> D
         return call_trade_agent(session, normalized_message)
     except Exception:
         return fallback_trade_agent(session, normalized_message)
+
+# =========================================================
+# CLARIFICATION SAFETY GUARDS
+# =========================================================
+_CLEAR_TRADE_DELIVERABLE_RE = re.compile(
+    r"(?i)\b(?:list|show|find|identify|which|who|buyers?|sellers?|suppliers?|"
+    r"importers?|exporters?|ports?|countries?|markets?|shipments?|records?|"
+    r"trend|growth|momentum|acceleration|demand|competition|price|unit\s+price|"
+    r"volume|quantity|value|share|concentration|dependency|retention|churn|"
+    r"reactivation|seasonality|peak\s+month|new\s+entrants?)\b"
+)
+
+_AMBIGUOUS_TRADE_INTENT_RE = re.compile(
+    r"(?i)\b(?:best|better|good|ideal|attractive|opportunit(?:y|ies)|potential|"
+    r"recommend|suggest|help\s+me|what\s+should\s+i|where\s+should\s+i)\b"
+)
+
+_EXPLICIT_METRIC_OR_FILTER_RE = re.compile(
+    r"(?i)(?:\b(?:average\s+)?(?:unit\s+)?price\b|\bshipment\s+value\b|"
+    r"\b(?:quantity|volume|demand|competition|growth|trend|share|concentration|"
+    r"retention|churn|reactivation|seasonality)\b|"
+    r"\b(?:above|below|over|under|greater\s+than|less\s+than|at\s+least|at\s+most)\b\s*"
+    r"(?:[$€£¥₹]|rs\.?\s*)?\s*\d)"
+)
+
+
+def _query_has_known_scope(
+    session: Dict[str, Any],
+    product_terms: List[str],
+    hs_code: Optional[str],
+    explicit_hs_codes: Optional[List[str]] = None,
+) -> bool:
+    """True when the query already has enough product/HS scope to execute.
+
+    This is deliberately conservative.  It is only a backstop against a model
+    asking a redundant clarification; normal HS resolution still owns the actual
+    product-to-HS scope.
+    """
+    if product_terms or hs_code or (explicit_hs_codes or []):
+        return True
+    focus = (session or {}).get("active_focus") or {}
+    return bool(focus.get("product_name") or focus.get("hs_code"))
+
+
+def _should_suppress_redundant_clarification(
+    session: Dict[str, Any],
+    query: str,
+    product_terms: List[str],
+    hs_code: Optional[str],
+    explicit_hs_codes: Optional[List[str]] = None,
+) -> bool:
+    """Guard clear executable trade queries from accidental ASK_CLARIFICATION.
+
+    Examples that should pass straight through:
+      - buyers of rice in USA above $3/kg
+      - top suppliers of cotton
+      - trend of HS 5201 in India
+
+    Examples that may still need clarification:
+      - best market for cotton
+      - help me sell rice
+      - recommend an opportunity for HS 5201
+    """
+    q = re.sub(r"\s+", " ", (query or "").strip())
+    if not q:
+        return False
+    if not _query_has_known_scope(session, product_terms, hs_code, explicit_hs_codes):
+        return False
+    if not _CLEAR_TRADE_DELIVERABLE_RE.search(q):
+        return False
+
+    ambiguous = bool(_AMBIGUOUS_TRADE_INTENT_RE.search(q))
+    explicit_metric = bool(_EXPLICIT_METRIC_OR_FILTER_RE.search(q))
+    if ambiguous and not explicit_metric:
+        return False
+
+    return True
+
+
+def _clarification_resume_context(session: Dict[str, Any], answer: str) -> tuple[bool, str, str]:
+    """Return (is_resume, original_query, combined_query).
+
+    Query-ambiguity clarification is different from the HS-domain picker.  When
+    the user answers a genuine clarification we must preserve the original query
+    verbatim and add only the missing answer.  Sending a terse choice such as
+    "Top buyers" as a new standalone query is what historically dropped filters
+    such as "above $3/kg".
+    """
+    focus = (session or {}).get("active_focus") or {}
+    if session.get("state") != STATE_AWAITING_CLARIFICATION:
+        return False, "", answer
+    if focus.get("pending_domain_disambiguation"):
+        return False, "", answer
+    if not focus.get("pending_clarification"):
+        return False, "", answer
+
+    original = str(
+        focus.get("pending_clarification_query")
+        or focus.get("pending_query_text")
+        or ""
+    ).strip()
+    if not original:
+        return False, "", answer
+
+    combined = (
+        f"{original}\n"
+        f"Clarification answer: {(answer or '').strip()}"
+    ).strip()
+    return True, original, combined
 
 # =========================================================
 # FOLLOWUP AGENT
@@ -2288,6 +2399,19 @@ def _chat_impl(req: ChatRequest, session: Dict[str, Any]):
     normalized = normalize_user_message(raw_message)
     append_turn(session, "user", normalized)
 
+    clarification_resume, clarification_original_query, trade_agent_message = (
+        _clarification_resume_context(session, normalized)
+    )
+    if not clarification_resume:
+        trade_agent_message = normalized
+    else:
+        # The original query can contain HS codes even when the terse clarification
+        # answer does not. Preserve them as current execution context.
+        current_explicit_hs_codes = dedupe_preserve(
+            extract_explicit_hs_codes(clarification_original_query)
+            + current_explicit_hs_codes
+        )
+
     if session["state"] == STATE_SETUP:
         parsed = extract_product_or_hs(normalized)
         if parsed["hs_code"]:
@@ -2331,7 +2455,7 @@ def _chat_impl(req: ChatRequest, session: Dict[str, Any]):
         if low in {"no", "n", "cancel", "stop"}:
             return _confirm_impl(req.session_id, session, "cancel")
 
-    agent_out = safe_call_trade_agent(session, normalized)
+    agent_out = safe_call_trade_agent(session, trade_agent_message)
     action = (agent_out.get("action") or "").upper().strip()
     assistant_text = (agent_out.get("assistant_text") or "").strip() or "Okay."
     clarification_q = agent_out.get("clarification_question")
@@ -2349,7 +2473,52 @@ def _chat_impl(req: ChatRequest, session: Dict[str, Any]):
     for remembered_product in get_mentioned_memory_products(session, raw_message):
         if remembered_product not in product_terms:
             product_terms.append(remembered_product)
+    if clarification_resume:
+        for pending_product in session["active_focus"].get("pending_product_terms") or []:
+            if pending_product and pending_product not in product_terms:
+                product_terms.append(pending_product)
+        if not hs_code:
+            hs_code = session["active_focus"].get("pending_hs_code")
     product_terms = dedupe_preserve(product_terms)
+
+    # Action-specific schema fields are not trustworthy just because the model emitted
+    # them. In particular an ASK_CLARIFICATION response once returned a truncated
+    # final_query_text; downstream HS resolution then treated the truncated text as the
+    # real query. Only CONFIRM_QUERY may supply final_query_text.
+    if action != "CONFIRM_QUERY":
+        final_query_text = None
+    if action != "ASK_CLARIFICATION":
+        clarification_q = None
+
+    # A clarification answer fills one missing slot; it must never replace the original
+    # query. Preserve the original constraints verbatim and only append the answer.
+    if clarification_resume:
+        action = "CONFIRM_QUERY"
+        final_query_text = trade_agent_message
+        clarification_q = None
+        assistant_text = "Got it. I’ll run that with your clarification."
+        session["active_focus"]["pending_clarification"] = None
+        session["active_focus"]["pending_clarification_query"] = None
+        print("[TRADE AGENT GUARD] clarification answer merged with original query")
+
+    # Deterministic backstop for a false-positive clarification. The outer EX-IRA
+    # pipeline can hand Text2SQL a fully concrete query; the inner Trade Agent must not
+    # ask 'what analysis?' when the query already names the deliverable and scope.
+    if (
+        action == "ASK_CLARIFICATION"
+        and _should_suppress_redundant_clarification(
+            session,
+            normalized,
+            product_terms,
+            hs_code,
+            current_explicit_hs_codes,
+        )
+    ):
+        action = "CONFIRM_QUERY"
+        final_query_text = normalized
+        clarification_q = None
+        assistant_text = "I’ll run that."
+        print("[TRADE AGENT GUARD] redundant clarification suppressed")
 
     # Never let an agent rewrite silently drop CURRENT explicit HS codes. If its clean
     # final query does not preserve the full explicit set, execute/confirm the raw user
@@ -2384,9 +2553,14 @@ def _chat_impl(req: ChatRequest, session: Dict[str, Any]):
     store_followups(session, followups)
 
     if product_terms:
+        hs_resolution_query = (
+            final_query_text
+            if action == "CONFIRM_QUERY" and final_query_text
+            else normalized
+        )
         hs_layer = run_hs_resolution_layer(
             session,
-            final_query_text or normalized,
+            hs_resolution_query,
             product_terms,
             explicit_scope_overrides,
             parse=hs_parse,
@@ -2417,7 +2591,19 @@ def _chat_impl(req: ChatRequest, session: Dict[str, Any]):
         session["state"] = STATE_AWAITING_CLARIFICATION
         if not clarification_q:
             clarification_q = "What do you want to achieve—buyers/sellers, demand, competition, price, trend, peak month, onboarding, or ports?"
-        session["active_focus"]["pending_clarification"] = clarification_q
+        focus = session["active_focus"]
+        focus["pending_clarification"] = clarification_q
+        # Preserve the exact query that this clarification belongs to. A terse reply
+        # (button or free text) must fill a slot in this query, never become a new query.
+        focus["pending_clarification_query"] = normalized
+        focus["pending_query_text"] = normalized
+        focus["pending_product_term"] = product_terms[0] if product_terms else product_term
+        focus["pending_product_terms"] = product_terms
+        focus["pending_explicit_hs_codes"] = current_explicit_hs_codes
+        focus["pending_explicit_product_hs_map"] = explicit_scope_overrides
+        focus["pending_profile_product_hs_map"] = profile_scope_overrides
+        focus["pending_scope_resolver_trace"] = scope_resolver_result
+        focus["pending_hs_code"] = hs_code
         messages.append(msg_clarification(clarification_q))
         messages.append(msg_followup(followups, title="Suggested next steps:"))
         append_turn(session, "assistant", f"Clarification: {clarification_q}")
@@ -2428,6 +2614,7 @@ def _chat_impl(req: ChatRequest, session: Dict[str, Any]):
             session["state"] = STATE_AWAITING_CLARIFICATION
             clarification_q = "Please rephrase as a concrete trade question you want to run."
             session["active_focus"]["pending_clarification"] = clarification_q
+            session["active_focus"]["pending_clarification_query"] = normalized
             messages.append(msg_clarification(clarification_q))
             messages.append(msg_followup(followups, title="Suggested questions:"))
             append_turn(session, "assistant", f"Clarification: {clarification_q}")
@@ -2442,6 +2629,8 @@ def _chat_impl(req: ChatRequest, session: Dict[str, Any]):
             explicit_hs_overrides=explicit_scope_overrides,
             profile_hs_overrides=profile_scope_overrides,
         )
+        session["active_focus"]["pending_clarification"] = None
+        session["active_focus"]["pending_clarification_query"] = None
         session["active_focus"]["pending_query_text"] = scoped_query
         session["active_focus"]["pending_product_term"] = product_terms[0] if product_terms else product_term
         session["active_focus"]["pending_product_terms"] = product_terms
@@ -2486,6 +2675,8 @@ def _confirm_impl(session_id: str, session: Dict[str, Any], decision: str):
 
     if decision == "cancel":
         session["active_focus"]["pending_query_text"] = None
+        session["active_focus"]["pending_clarification"] = None
+        session["active_focus"]["pending_clarification_query"] = None
         session["active_focus"]["pending_product_term"] = None
         session["active_focus"]["pending_product_terms"] = []
         session["active_focus"]["pending_hs_code"] = None
@@ -2513,6 +2704,8 @@ def _confirm_impl(session_id: str, session: Dict[str, Any], decision: str):
 
     session["active_focus"]["pending_hs_only_codes"] = []
     session["active_focus"]["pending_query_text"] = None
+    session["active_focus"]["pending_clarification"] = None
+    session["active_focus"]["pending_clarification_query"] = None
     session["active_focus"]["pending_product_term"] = None
     session["active_focus"]["pending_product_terms"] = []
     session["active_focus"]["pending_hs_code"] = None

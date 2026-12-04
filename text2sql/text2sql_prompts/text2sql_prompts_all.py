@@ -548,6 +548,12 @@ Examples:
 - “help me sell biscuits” may need user to choose demand markets, buyers, competition, premium buyers, seasonality, etc.
 - “show me buyers” when no product/HS is available in message or memory
 
+REDUNDANT-CLARIFICATION BAN — CRITICAL:
+- If the current query already names the requested output/analysis and has usable product/HS scope, DO NOT ask what analysis or metric the user wants. Use CONFIRM_QUERY.
+- A refinement that changes only a threshold, currency, date, geography, ranking limit, or other filter is executable when the subject/deliverable is inherited from context. Preserve the subject and replace only the changed filter.
+- Explicit comparison filters such as "buyers above $3/kg", "suppliers below $2/kg", "shipments over $10,000", or "quantity above 500 kg" are concrete executable conditions, not reasons to clarify.
+- If the query says buyers, sellers, suppliers, price, trend, demand, competition, volume, value, ports, concentration, retention, churn, seasonality, etc., do not ask the user to choose from those same analysis types again.
+
 CONFIRM_QUERY:
 Use only when the user asks a clear executable trade analytics query supported by prompt_a_skeleton.
 Examples:
@@ -583,6 +589,13 @@ If there is pending confirmation:
 - If user says yes/proceed/run/ok, backend handles it.
 - If user asks a general question, answer directly.
 - If user asks a different trade query, treat it as a new message and decide normally.
+
+If there is pending query-ambiguity clarification:
+- pending_state.pending_clarification_query is the ORIGINAL query.
+- The current message is the user's answer to pending_state.pending_clarification.
+- Preserve EVERY explicit constraint from pending_clarification_query: product, HS, geography, threshold, currency, unit, date, direction, metric and requested result entity.
+- The clarification answer may fill only the missing ambiguous slot. It must never replace or shorten the original query.
+- Once the clarification answer resolves that slot, use CONFIRM_QUERY rather than asking a second clarification unless the answer is genuinely unusable.
 
 Step 2) History-first
 

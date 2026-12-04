@@ -48,10 +48,13 @@ one and it is sent back as their reply, so it must read as something a person
 would say.
 
 RULES
-- Take the candidates the question itself offers. Most clarifying questions name
-  them: "high demand, low competition, or premium prices" gives you three.
-- When the question names fewer than {n}, add the obvious remaining ones for that
-  kind of question. When it names more, keep the first {n}.
+- Take ONLY candidates the clarification question itself explicitly offers. Most
+  clarifying questions name them: "high demand, low competition, or premium prices"
+  gives you those three.
+- NEVER invent, infer, complete, or add an "obvious" option that the clarification
+  did not explicitly offer.
+- If the question does not explicitly offer at least two bounded choices, return an
+  empty list so the user can answer in free text.
 - Two to {n} options. Never more.
 - Each option is a short phrase, two to five words, no trailing punctuation.
 - Options must be genuinely different from each other.
