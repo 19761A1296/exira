@@ -5,12 +5,12 @@
 <title>Exira chart JSON viewer</title>
 <script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>
 <style>
-  body { background:#0f1f32; color:#dce6f4; font-family:Inter, Segoe UI, sans-serif; margin:24px; }
-  textarea { width:100%; height:140px; background:#0b1726; color:#dce6f4; border:1px solid #31445e; border-radius:8px; padding:8px; font-family:monospace; font-size:12px; }
-  button { background:#14b8a6; color:#0f1f32; border:0; border-radius:8px; padding:8px 14px; font-weight:600; cursor:pointer; margin:8px 8px 16px 0; }
+  body { background:#020303; color:#E4E5E7; font-family:Inter, Segoe UI, sans-serif; margin:24px; }
+  textarea { width:100%; height:140px; background:#101010; color:#E4E5E7; border:1px solid rgba(255,255,255,.12); border-radius:8px; padding:8px; font-family:monospace; font-size:12px; }
+  button { background:linear-gradient(90deg,#FFBA6A,#D8D3FF 55%,#6FE2FF); color:#0A0B0E; border:0; border-radius:8px; padding:8px 14px; font-weight:600; cursor:pointer; margin:8px 8px 16px 0; }
   #chart { min-height:380px; }
-  table { border-collapse:collapse; font-size:13px; } td, th { border:1px solid #31445e; padding:4px 8px; }
-  .muted { color:#8194aa; font-size:12px; }
+  table { border-collapse:collapse; font-size:13px; } td, th { border:1px solid rgba(255,255,255,.09); padding:4px 8px; }
+  .muted { color:rgba(255,255,255,.5); font-size:12px; }
 </style>
 </head>
 <body>
@@ -20,7 +20,7 @@
 <textarea id="json"></textarea><br>
 <button onclick="renderFromText()">Render</button>
 <button onclick="askApi()">Ask API</button>
-<input id="q" placeholder="Question for the API" style="width:40%;padding:8px;border-radius:8px;border:1px solid #31445e;background:#0b1726;color:#dce6f4">
+<input id="q" placeholder="Question for the API" style="width:40%;padding:8px;border-radius:8px;border:1px solid rgba(255,255,255,.12);background:#101010;color:#E4E5E7">
 <div id="chart"></div>
 <div id="table"></div>
 
@@ -32,7 +32,33 @@ const SAMPLE = {
  "chart": {
   "data": [
    {
-    "hovertemplate": "%{y}<br>%{x:,.2f}<extra></extra>",
+    "customdata": [
+     [
+      "Korea"
+     ],
+     [
+      "Japan"
+     ],
+     [
+      "Germany"
+     ],
+     [
+      "Russia"
+     ],
+     [
+      "Saudi Arabia"
+     ],
+     [
+      "USA"
+     ],
+     [
+      "UAE"
+     ],
+     [
+      "China"
+     ]
+    ],
+    "hovertemplate": "%{customdata[0]}<br>%{x:,.2f}<extra></extra>",
     "legendgroup": "",
     "marker": {
      "color": [
@@ -94,21 +120,21 @@ const SAMPLE = {
     "title": {
      "text": "value",
      "font": {
-      "color": "#9fb0c5",
+      "color": "#9A9B9E",
       "size": 11
      },
      "standoff": 10
     },
     "tickfont": {
-     "color": "#9fb0c5",
+     "color": "#9A9B9E",
      "size": 11
     },
     "showgrid": true,
-    "gridcolor": "rgba(148,163,184,.10)",
+    "gridcolor": "rgba(255,255,255,.07)",
     "automargin": true,
     "ticks": "",
     "zeroline": false,
-    "linecolor": "rgba(148,163,184,.16)"
+    "linecolor": "rgba(255,255,255,.12)"
    },
    "yaxis": {
     "anchor": "x",
@@ -119,27 +145,27 @@ const SAMPLE = {
     "title": {
      "text": "country",
      "font": {
-      "color": "#9fb0c5",
+      "color": "#9A9B9E",
       "size": 11
      },
      "standoff": 10
     },
     "tickfont": {
-     "color": "#9fb0c5",
+     "color": "#9A9B9E",
      "size": 11
     },
     "showgrid": false,
-    "gridcolor": "rgba(148,163,184,.10)",
+    "gridcolor": "rgba(255,255,255,.07)",
     "automargin": true,
     "ticks": "",
     "zeroline": false,
-    "linecolor": "rgba(148,163,184,.16)"
+    "linecolor": "rgba(255,255,255,.12)"
    },
    "legend": {
     "tracegroupgap": 0,
     "font": {
      "size": 11,
-     "color": "#aebed1"
+     "color": "#A9AAAD"
     },
     "bgcolor": "rgba(0,0,0,0)",
     "orientation": "h",
@@ -156,14 +182,17 @@ const SAMPLE = {
    },
    "barmode": "relative",
    "height": 352,
+   "title": {
+    "text": ""
+   },
    "font": {
-    "color": "#dce6f4",
+    "color": "#E4E5E7",
     "family": "Inter, Segoe UI, sans-serif"
    },
    "coloraxis": {
     "colorbar": {
      "tickfont": {
-      "color": "#9fb0c5",
+      "color": "#9A9B9E",
       "size": 10
      },
      "outlinewidth": 0,
@@ -198,12 +227,11 @@ const SAMPLE = {
    },
    "hoverlabel": {
     "font": {
-     "color": "#f8fafc"
+     "color": "#F3F4F6"
     },
-    "bgcolor": "#0f1f32",
+    "bgcolor": "#161616",
     "bordercolor": "#14b8a6"
    },
-   "title": {},
    "colorway": [
     "#14b8a6",
     "#fb7185",
