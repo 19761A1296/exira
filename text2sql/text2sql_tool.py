@@ -234,6 +234,7 @@ from text2sql.session_store import STORE as SESSION_STORE, SessionBusy
 from text2sql import hs_resolver
 from text2sql.velodb_sql_optimizer import optimize_velodb_sql
 from text2sql.null_coverage import run_null_coverage
+from text2sql.country_coverage import run_country_coverage
 
 # =========================================================
 # REQUEST MODELS
@@ -2097,6 +2098,11 @@ def execute_prompt_pipeline(final_query_text: str) -> Dict[str, Any]:
                 null_cov = run_null_coverage(sql_to_run)
                 dbg("NULL COVERAGE SQL", null_cov.get("sql") or f"skipped: {null_cov.get('skipped_reason')}")
                 dbg("NULL COVERAGE NOTE", null_cov.get("note") or "-")
+                # Country coverage (text2sql only): countries in the question / SQL and
+                # in the first rows / narrative, looked up in public.country_coverage.
+                country_cov = run_country_coverage(sql_to_run, final_query_text, rows, cols, narrative)
+                dbg("COUNTRY COVERAGE", {"query": country_cov.get("countries_query"), "answer": country_cov.get("countries_answer"), "skipped": country_cov.get("skipped_reason")})
+                dbg("COUNTRY COVERAGE NOTE", country_cov.get("note") or "-")
                 dbg("FINAL JSON", {"narrative": narrative, "visualization": visualization})
                 dbg("ANSWER", narrative)
                 return {
@@ -2104,6 +2110,8 @@ def execute_prompt_pipeline(final_query_text: str) -> Dict[str, Any]:
                     "narrative": narrative,
                     "null_coverage": {k: v for k, v in null_cov.items() if k != "note"},
                     "null_coverage_note": null_cov.get("note") or "",
+                    "country_coverage": {k: v for k, v in country_cov.items() if k != "note"},
+                    "country_coverage_note": country_cov.get("note") or "",
                     "visualization": visualization,
                     "sql": sql_to_run,
                     "rows": rows,
@@ -2768,6 +2776,7 @@ def _confirm_impl(session_id: str, session: Dict[str, Any], decision: str):
         "rows": (result.get("rows") or [])[:RESULT_ROWS_TRACE_LIMIT],
         "visualization": result.get("visualization") or default_visualization(result.get("rows") or [], result.get("cols") or []),
         "null_coverage": result.get("null_coverage") or {},
+        "country_coverage": result.get("country_coverage") or {},
         "meta": {
             "stage": result.get("stage"),
             "product_scope_resolver": pending_scope_resolver_trace,
@@ -2804,9 +2813,11 @@ def _confirm_impl(session_id: str, session: Dict[str, Any], decision: str):
     )
 
     followups = generate_post_execution_followups(session)
-    # Null coverage note: appended to the answer text only (not to history / Prompt C).
+    # Null coverage + country coverage notes: appended to the answer text only
+    # (not to history / Prompt C), null coverage first, then country coverage.
     null_note = (result.get("null_coverage_note") or "").strip()
-    shown = f"{narrative}\n\n{null_note}" if null_note else narrative
+    country_note = (result.get("country_coverage_note") or "").strip()
+    shown = "\n\n".join(part for part in (narrative, null_note, country_note) if part)
     messages = [msg_answer(shown, data=trace)]
     if followups:
         messages.append(msg_followup(followups, title="Follow-up questions:"))
