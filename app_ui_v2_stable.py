@@ -31,6 +31,7 @@ except Exception:
     PLOTLY_AVAILABLE = False
 
 from engine_adapter import ENGINE, HS2_DOMAIN_MAP
+from charts.exira_charts import build_figure, apply_theme, PLOTLY_CONFIG
 from hs_memory import collect_hs_from_memory
 
 from database import info_database as db
@@ -610,86 +611,9 @@ def _number_prefix(
     return ""
 
 
-def _plotly_layout(
-    fig,
-    title: str = "",
-    horizontal: bool = False
-):
-
-    if not PLOTLY_AVAILABLE:
-        return fig
-
-    fig.update_layout(
-        title=None,
-
-        paper_bgcolor="rgba(0,0,0,0)",
-        plot_bgcolor="rgba(0,0,0,0)",
-
-        font=dict(
-            color="#dce6f4",
-            family="Inter, Segoe UI, sans-serif"
-        ),
-
-        margin=dict(
-            l=18,
-            r=18,
-            t=18,
-            b=18
-        ),
-
-        hoverlabel=dict(
-            bgcolor="#0f1f32",
-            font_color="#f8fafc",
-            bordercolor="#31445e"
-        ),
-
-        legend=dict(
-            bgcolor="rgba(0,0,0,0)",
-            orientation="h",
-            yanchor="bottom",
-            y=1.01,
-            xanchor="left",
-            x=0,
-            font=dict(
-                size=11,
-                color="#aebed1"
-            ),
-        ),
-    )
-
-    fig.update_xaxes(
-        showgrid=False,
-        zeroline=False,
-        linecolor="rgba(148,163,184,.16)",
-
-        tickfont=dict(
-            color="#9fb0c5",
-            size=11
-        ),
-
-        title_font=dict(
-            color="#9fb0c5",
-            size=11
-        ),
-    )
-
-    fig.update_yaxes(
-        gridcolor="rgba(148,163,184,.10)",
-        zeroline=False,
-        linecolor="rgba(148,163,184,.16)",
-
-        tickfont=dict(
-            color="#9fb0c5",
-            size=11
-        ),
-
-        title_font=dict(
-            color="#9fb0c5",
-            size=11
-        ),
-    )
-
-    return fig
+def _plotly_layout(fig, title: str = "", horizontal: bool = False):
+    """Kept for backward compatibility — theme now lives in charts/exira_charts.py."""
+    return apply_theme(fig, horizontal=horizontal)
 
 
 # =========================================================
@@ -4267,131 +4191,33 @@ def sidebar():
 # =========================================================
 
 def _draw_chart(spec: dict, rows: list):
+    """Draw one chart from a Prompt C spec and its rows.
 
-    """Draw one chart from a Prompt C spec and its rows."""
-
+    The figure is built by charts.exira_charts.build_figure (no Streamlit inside),
+    so the API can return the exact same chart as JSON via chart_payload().
+    """
     spec = spec or {}
-
     rows = rows or []
-
-    vtype = spec.get("type", "none")
-
-    if vtype == "none" or not rows:
-
+    if spec.get("type", "none") == "none" or not rows:
         return
 
-
-
     df = pd.DataFrame(rows)
-
-    title = spec.get("title")
-
-    x, y = spec.get("x_column"), spec.get("y_column")
-
-    series, trend = spec.get("series_column"), spec.get("trendline_column")
-
-
-
-    if title:
-
-        st.markdown(f"**{title}**")
-
-
+    if spec.get("title"):
+        st.markdown(f"**{spec['title']}**")
 
     try:
-
-        if vtype == "structured_table":
-
-            cols = [c for c in (spec.get("columns") or []) if c in df.columns]
-
-            st.dataframe(df[cols] if cols else df, use_container_width=True)
-
-            return
-
-
-
-        if not x or not y or x not in df.columns or y not in df.columns:
-
-            st.dataframe(df, use_container_width=True)
-
-            return
-
-
-
-        if vtype == "bar_chart":
-
-            if series and series in df.columns:
-
-                st.bar_chart(df.pivot_table(index=x, columns=series,
-
-                                            values=y, aggfunc="sum"))
-
-            else:
-
-                st.bar_chart(df.set_index(x)[y])
-
-
-
-        elif vtype == "line_chart":
-
-            ycols = [y]
-
-            if trend and trend in df.columns:
-
-                ycols.append(trend)
-
-            if series and series in df.columns and not trend:
-
-                st.line_chart(df.pivot_table(index=x, columns=series,
-
-                                             values=y, aggfunc="sum"))
-
-            else:
-
-                st.line_chart(df.set_index(x)[ycols])
-
-
-
-        elif vtype == "scatter_chart":
-
-            st.scatter_chart(df, x=x, y=y,
-
-                             color=series if series in df.columns else None)
-
-
-
-        elif vtype == "pie_chart":
-
-            chart = (
-
-                alt.Chart(df).mark_arc()
-
-                .encode(theta=alt.Theta(f"{y}:Q"),
-
-                        color=alt.Color(f"{x}:N"),
-
-                        tooltip=[x, y])
-
-            )
-
-            st.altair_chart(chart, use_container_width=True)
-
-
-
-        else:
-
-            st.dataframe(df, use_container_width=True)
-
-
-
+        fig = build_figure(spec, rows)
     except Exception as exc:
-
         st.caption(f"Could not draw the chart ({exc}) — showing the data instead.")
+        fig = None
 
-        st.dataframe(df, use_container_width=True)
+    if fig is not None:
+        st.plotly_chart(fig, use_container_width=True, config=PLOTLY_CONFIG)
+        return
 
-
-
+    # Table: structured_table, missing columns, or chart failure
+    cols = [c for c in (spec.get("columns") or []) if c in df.columns]
+    st.dataframe(df[cols] if cols else df, use_container_width=True)
 
 
 def _chartable(trace: dict) -> list:

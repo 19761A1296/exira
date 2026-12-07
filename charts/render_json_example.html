@@ -1,0 +1,316 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Exira chart JSON viewer</title>
+<script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>
+<style>
+  body { background:#0f1f32; color:#dce6f4; font-family:Inter, Segoe UI, sans-serif; margin:24px; }
+  textarea { width:100%; height:140px; background:#0b1726; color:#dce6f4; border:1px solid #31445e; border-radius:8px; padding:8px; font-family:monospace; font-size:12px; }
+  button { background:#14b8a6; color:#0f1f32; border:0; border-radius:8px; padding:8px 14px; font-weight:600; cursor:pointer; margin:8px 8px 16px 0; }
+  #chart { min-height:380px; }
+  table { border-collapse:collapse; font-size:13px; } td, th { border:1px solid #31445e; padding:4px 8px; }
+  .muted { color:#8194aa; font-size:12px; }
+</style>
+</head>
+<body>
+<h3>Exira chart JSON viewer</h3>
+<p class="muted">Paste an Exira API response (or just its <code>chart</code> object) and click Render.
+  Or set API_URL below to call your FastAPI endpoint directly.</p>
+<textarea id="json"></textarea><br>
+<button onclick="renderFromText()">Render</button>
+<button onclick="askApi()">Ask API</button>
+<input id="q" placeholder="Question for the API" style="width:40%;padding:8px;border-radius:8px;border:1px solid #31445e;background:#0b1726;color:#dce6f4">
+<div id="chart"></div>
+<div id="table"></div>
+
+<script>
+const API_URL = "http://localhost:8000/ask";   // change to your endpoint
+
+// Sample response produced by charts.exira_charts.chart_payload()
+const SAMPLE = {
+ "chart": {
+  "data": [
+   {
+    "hovertemplate": "%{y}<br>%{x:,.2f}<extra></extra>",
+    "legendgroup": "",
+    "marker": {
+     "color": [
+      "#0f766e",
+      "#0f766e",
+      "#0f766e",
+      "#0f766e",
+      "#0f766e",
+      "#0f766e",
+      "#0f766e",
+      "#14b8a6"
+     ],
+     "pattern": {
+      "shape": ""
+     },
+     "line": {
+      "width": 0
+     }
+    },
+    "name": "",
+    "orientation": "h",
+    "showlegend": false,
+    "textposition": "auto",
+    "x": {
+     "dtype": "f8",
+     "bdata": "MzMzMzMz+z/NzMzMzMwAQM3MzMzMzARAZmZmZmZmDkCamZmZmZkRQGZmZmZmZhRAzczMzMzMGEDNzMzMzMwtQA=="
+    },
+    "xaxis": "x",
+    "y": [
+     "Korea",
+     "Japan",
+     "Germany",
+     "Russia",
+     "Saudi Arabia",
+     "USA",
+     "UAE",
+     "China"
+    ],
+    "yaxis": "y",
+    "type": "bar"
+   }
+  ],
+  "layout": {
+   "template": {
+    "data": {
+     "scatter": [
+      {
+       "type": "scatter"
+      }
+     ]
+    }
+   },
+   "xaxis": {
+    "anchor": "y",
+    "domain": [
+     0.0,
+     1.0
+    ],
+    "title": {
+     "text": "value",
+     "font": {
+      "color": "#9fb0c5",
+      "size": 11
+     },
+     "standoff": 10
+    },
+    "tickfont": {
+     "color": "#9fb0c5",
+     "size": 11
+    },
+    "showgrid": true,
+    "gridcolor": "rgba(148,163,184,.10)",
+    "automargin": true,
+    "ticks": "",
+    "zeroline": false,
+    "linecolor": "rgba(148,163,184,.16)"
+   },
+   "yaxis": {
+    "anchor": "x",
+    "domain": [
+     0.0,
+     1.0
+    ],
+    "title": {
+     "text": "country",
+     "font": {
+      "color": "#9fb0c5",
+      "size": 11
+     },
+     "standoff": 10
+    },
+    "tickfont": {
+     "color": "#9fb0c5",
+     "size": 11
+    },
+    "showgrid": false,
+    "gridcolor": "rgba(148,163,184,.10)",
+    "automargin": true,
+    "ticks": "",
+    "zeroline": false,
+    "linecolor": "rgba(148,163,184,.16)"
+   },
+   "legend": {
+    "tracegroupgap": 0,
+    "font": {
+     "size": 11,
+     "color": "#aebed1"
+    },
+    "bgcolor": "rgba(0,0,0,0)",
+    "orientation": "h",
+    "yanchor": "bottom",
+    "y": 1.01,
+    "xanchor": "left",
+    "x": 0
+   },
+   "margin": {
+    "t": 36,
+    "l": 18,
+    "r": 18,
+    "b": 18
+   },
+   "barmode": "relative",
+   "height": 352,
+   "font": {
+    "color": "#dce6f4",
+    "family": "Inter, Segoe UI, sans-serif"
+   },
+   "coloraxis": {
+    "colorbar": {
+     "tickfont": {
+      "color": "#9fb0c5",
+      "size": 10
+     },
+     "outlinewidth": 0,
+     "thickness": 10
+    },
+    "colorscale": [
+     [
+      0.0,
+      "#0b2a33"
+     ],
+     [
+      0.2,
+      "#0f4c4f"
+     ],
+     [
+      0.4,
+      "#0f766e"
+     ],
+     [
+      0.6,
+      "#14b8a6"
+     ],
+     [
+      0.8,
+      "#5eead4"
+     ],
+     [
+      1.0,
+      "#ccfbf1"
+     ]
+    ]
+   },
+   "hoverlabel": {
+    "font": {
+     "color": "#f8fafc"
+    },
+    "bgcolor": "#0f1f32",
+    "bordercolor": "#14b8a6"
+   },
+   "title": {},
+   "colorway": [
+    "#14b8a6",
+    "#fb7185",
+    "#60a5fa",
+    "#fbbf24",
+    "#c084fc",
+    "#34d399",
+    "#f97316",
+    "#94a3b8"
+   ],
+   "paper_bgcolor": "rgba(0,0,0,0)",
+   "plot_bgcolor": "rgba(0,0,0,0)",
+   "bargap": 0.28,
+   "bargroupgap": 0.08
+  }
+ },
+ "config": {
+  "displaylogo": false,
+  "modeBarButtonsToRemove": [
+   "lasso2d",
+   "select2d",
+   "autoScale2d"
+  ]
+ },
+ "visualization": {
+  "type": "bar_chart",
+  "x_column": "country",
+  "y_column": "value"
+ },
+ "rows": [
+  {
+   "country": "China",
+   "value": "14.9"
+  },
+  {
+   "country": "UAE",
+   "value": "6.2"
+  },
+  {
+   "country": "USA",
+   "value": "5.1"
+  },
+  {
+   "country": "Saudi Arabia",
+   "value": "4.4"
+  },
+  {
+   "country": "Russia",
+   "value": "3.8"
+  },
+  {
+   "country": "Germany",
+   "value": "2.6"
+  },
+  {
+   "country": "Japan",
+   "value": "2.1"
+  },
+  {
+   "country": "Korea",
+   "value": "1.7"
+  }
+ ]
+};
+
+function render(resp) {
+  // Accepts the full payload {chart, config, rows, ...} or a bare {data, layout}
+  const chart = resp.chart !== undefined ? resp.chart : (resp.data ? resp : null);
+  const config = Object.assign({responsive: true}, resp.config || {});
+  const chartDiv = document.getElementById("chart");
+  const tableDiv = document.getElementById("table");
+  tableDiv.innerHTML = "";
+  if (chart) {
+    Plotly.newPlot(chartDiv, chart.data, chart.layout, config);
+  } else {
+    Plotly.purge(chartDiv);
+    renderTable(resp.rows || [], tableDiv);   // chart is null -> show the rows
+  }
+}
+
+function renderTable(rows, el) {
+  if (!rows.length) { el.textContent = "No data."; return; }
+  const cols = Object.keys(rows[0]);
+  const t = document.createElement("table");
+  const head = t.insertRow();
+  cols.forEach(c => { const th = document.createElement("th"); th.textContent = c; head.appendChild(th); });
+  rows.forEach(r => { const tr = t.insertRow(); cols.forEach(c => { tr.insertCell().textContent = r[c]; }); });
+  el.appendChild(t);
+}
+
+function renderFromText() {
+  try { render(JSON.parse(document.getElementById("json").value)); }
+  catch (e) { alert("Invalid JSON: " + e.message); }
+}
+
+async function askApi() {
+  const query = document.getElementById("q").value.trim();
+  if (!query) { alert("Type a question first"); return; }
+  const res = await fetch(API_URL, {method: "POST", headers: {"Content-Type": "application/json"},
+                                    body: JSON.stringify({query})});
+  const body = await res.json();
+  document.getElementById("json").value = JSON.stringify(body, null, 1);
+  render(body);
+}
+
+document.getElementById("json").value = JSON.stringify(SAMPLE, null, 1);
+render(SAMPLE);
+</script>
+</body>
+</html>
