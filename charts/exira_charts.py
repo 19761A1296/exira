@@ -81,6 +81,7 @@ def apply_theme(fig, horizontal: bool = False):
     """Apply the Exira dark Teal & Coral look to any Plotly figure."""
     if fig is None:
         return fig
+    horizontal = bool(horizontal)  # accept numpy bools from callers
 
     fig.update_layout(
         template="none",  # our theme sets everything; keeps JSON small
@@ -164,7 +165,10 @@ def build_figure(spec: dict, rows: list):
 
     if vtype == "bar_chart":
         labels = df[x].astype(str)
-        horizontal = series is None and (df[x].nunique() > 6 or labels.str.len().max() > 12)
+        max_len = labels.str.len().max()
+        # bool(...): pandas comparisons return numpy.bool_, which Plotly rejects
+        horizontal = bool(series is None and (df[x].nunique() > 6
+                                              or (pd.notna(max_len) and max_len > 12)))
 
         if series:
             fig = px.bar(df, x=x, y=y, color=series, barmode="group",
