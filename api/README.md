@@ -49,6 +49,70 @@ Snowflake settings). Optional: `API_WORKERS` (parallel jobs, default 8),
 - `suggestion` — a suggested question or HS-domain button (`view.chat.options`)
 - `clarification` — an option of `view.chat.clarification`
 
+## POST /chat — the one endpoint for the main website
+
+The website owns sign-in, companies and the session list; the bot only answers.
+One call per message, and it waits for the full answer (allow ~3 minutes).
+Onboarding is separate: `company_id` must already exist for the user.
+
+Set `EXIRA_API_KEY=<secret>` in `.env`. Every call sends header `X-API-Key: <secret>`.
+
+Request:
+
+```json
+{
+  "user_id": "baxter_user_001",
+  "company_id": 1,
+  "session_id": null,
+  "message": "Who are the top buyers of coffee in Germany?",
+  "message_type": "typed",
+  "hs_code": null,
+  "end_session": false
+}
+```
+
+| field | |
+|---|---|
+| `session_id` | empty = new session; always send back the one returned |
+| `message_type` | `typed` · `suggestion` · `hs_pick` · `clarification` |
+| `hs_code` | optional, skips the HS picker for this question |
+| `end_session` | `true` saves the session summary (message optional) |
+
+Response:
+
+```json
+{
+  "session_id": 12,
+  "status": "answered",
+  "answer": "markdown text",
+  "charts": [{"source": "trade", "type": "bar_chart", "title": "...", "x": "buyer", "y": "value_usd",
+              "series": null, "trendline": null, "columns": ["buyer", "value_usd"], "rows": [{...}]}],
+  "hs_options": [],
+  "clarification": null,
+  "suggestions": ["..."],
+  "thinking_steps": [],
+  "web_sources": [],
+  "notes": [],
+  "scope": {"label": "HS 0901", "hs_code": "0901"},
+  "error": null
+}
+```
+
+`status`: `answered` · `needs_hs_pick` (show `hs_options`, send the pick with
+`message_type: hs_pick`) · `needs_clarification` (show `clarification.options`,
+send the pick with `message_type: clarification`) · `session_ended`
+(`session_summary` added) · `error` (bot-side failure, see `error`).
+
+Chart `type`: `bar_chart` · `line_chart` · `pie_chart` · `scatter_chart` ·
+`structured_table`. `x`/`y`/`series`/`trendline` are column names in `rows`.
+
+HTTP errors: `400` bad input · `401` bad key · `404` company/session not found for
+this user · `409` session still busy, or 10-session limit · `500` crash.
+
+Postman: import `api/Exira_chat.postman_collection.json`, set the variables,
+and raise Postman's request timeout. Request 1 saves `session_id` automatically.
+`?debug=true` adds full traces under `debug`.
+
 ## Debug
 
 Add `?debug=true` to any call to get full traces (SQL, prompts, flow, resolution)

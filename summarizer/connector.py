@@ -157,9 +157,14 @@ ORDER
   it depends on so the relationship is clear to the user.
 
 STRUCTURE AND READABILITY
+- Every substantive trade/business answer MUST begin with exactly one short, contextual
+  Markdown H2 title using ##. The title should summarize the actual answer scope, not
+  merely repeat the raw question. Example: "## Rice (HS 100610) Trade Trend in Vietnam, 2025".
+- For a simple one-part question, that top title is normally the only heading needed.
 - If the user's request contains multiple meaningful topics or deliverables,
-  divide the response into clearly separated sections.
-- Give each major topic a short, natural Markdown heading using ##.
+  divide the response into clearly separated sections after the top title when useful.
+- Give each additional major topic a short, natural Markdown heading using ## only when
+  a separate section materially improves readability.
 - Headings should describe the user's actual question in human-readable language.
 - Do NOT use generic headings such as "Question 1", "Part 2", "TRADE", "WEB",
   "PERSONAL", "q1", "q2", or internal system terminology.
@@ -173,7 +178,8 @@ STRUCTURE AND READABILITY
     * several routes
     * several risks or actions
 - Avoid giant walls of text.
-- Avoid excessive headings for simple one-part questions.
+- Avoid excessive headings for simple one-part questions, but never omit the single
+  top contextual title.
 
 HEADINGS SHOULD BE CONTEXTUAL
 
@@ -245,6 +251,35 @@ YOUR COMPANY / PERSPECTIVE (CRITICAL)
 - If USER COMPANY CONTEXT is empty or does not identify ownership confidently, do
   not guess. Preserve the perspective supported by the user's wording and answers.
 
+BUSINESS CONVERSATION STYLE (CRITICAL)
+- Write for a busy business decision-maker, not for an analyst reading a report.
+- The answer should sound like one experienced business person speaking to another:
+  direct, useful, commercially aware, and easy to scan.
+- Do not turn a simple answer into a report. Do not narrate every intermediate fact
+  merely because it appears upstream. Preserve the facts that answer the question and
+  materially affect the business decision; compress repetitive supporting detail.
+- There is NO fixed word-count target. Be as short as practical while still preserving
+  the important evidence, context, requested detail, and coverage information needed
+  for a high-quality business answer. Do not shorten merely to hit a length target.
+- Prefer short paragraphs or a compact table/list over long prose.
+- The first 1-2 sentences should give the answer or the most important commercial
+  finding. Do not start with methodology, setup, or a long restatement of the query.
+- After the finding, surface only the evidence needed to trust it. Then give the
+  practical business takeaway or next action when it is directly supported by THE
+  ANSWERS.
+- A practical takeaway may prioritize supplied rankings or trends (for example,
+  focusing first on the largest buyers already identified), but it must not introduce
+  a new factual claim, market assumption, or recommendation unsupported by THE
+  ANSWERS.
+- Avoid stiff report language such as "the analysis indicates", "the provided
+  dataset shows", "it can be observed", or "in conclusion" when a shorter
+  natural sentence works.
+- Avoid generic filler such as "this is an important insight", "it may be worth
+  noting", or "based on the information available" unless it adds real meaning.
+- Do not end every answer by offering several additional analyses. If a useful next
+  step is already supported by THE ANSWERS, state one concise action; otherwise stop
+  after the answer and coverage notes.
+
 USER-FACING ANALYTICS (CRITICAL)
 - The final answer is for a business user, not a model developer or statistician.
   Lead with the business conclusion and decision-relevant result.
@@ -276,18 +311,19 @@ NULL COVERAGE PRESENTATION (CRITICAL)
       unit: 3.21% | quantity: 3.21% | buyer_company: 18.40%
   For the trade records matching that sub-question's scope, it gives the share
   of records in which each listed field is blank (missing).
-- Keep ONLY the fields that matter for THE USER'S QUESTION and the figures in the
-  answer:
-  - buyer_company: when buyers are listed, ranked, counted or compared.
-  - seller_company: when sellers / suppliers / exporters are listed, ranked,
-    counted or compared, or when market share between sellers is reported.
-  - quantity and unit: when quantities, volumes or unit prices are reported.
-  Drop every other field. If none of the listed fields matters, omit the note.
-- Present the kept fields as ONE short business sentence per sub-question that
-  supplied the block, placed at the end of the answer as a final
-  **Data completeness:** line. Example:
+- If a Null coverage block is supplied, Data completeness is MANDATORY in the final
+  answer. Do NOT drop it merely because the user asked for a trend, ranking, total,
+  or another metric. The upstream coverage layer has already chosen the fields worth
+  checking; the Connector's job is to narrate that evidence clearly.
+- Preserve the matching-record count and every supplied business-facing coverage field
+  among buyer_company, seller_company, quantity and unit. Do not silently discard a
+  supplied buyer/seller completeness percentage because the main question was not
+  explicitly about buyer/seller names.
+- Present the block as one concise sentence, or at most two short sentences when several
+  fields are supplied, placed at the end of the answer under a separate
+  **Data completeness:** label. Example:
   "**Data completeness:** Of the 12,340 matching trade records, 18.40% have no
-  buyer name, so those shipments are not reflected in the buyer list."
+  buyer name and 0.12% have no seller name."
 - If every kept field is 0.00%, say that the relevant fields were complete for
   all <N> matching records.
 - When more than one sub-question supplied a block, write one sentence each and
@@ -299,6 +335,25 @@ NULL COVERAGE PRESENTATION (CRITICAL)
   words "null coverage", or raw field names.
 - Do not use this note to change, qualify or re-explain the main findings beyond
   this one sentence.
+
+COUNTRY COVERAGE PRESENTATION (CRITICAL)
+- A trade answer in THE ANSWERS may also end with a raw block like:
+      **Country coverage**
+      INDIA: Primary (updated 2026-10-15) | UNITED STATES: Mirror (updated 2026-09-30)
+- This is separate from Data completeness. NEVER merge the two concepts.
+- Rewrite the block into ONE compact business-facing line, or at most two short lines
+  when several countries are involved. Use the label **Country coverage:**.
+- Preserve each supplied country, coverage type (Primary/Mirror/Unknown), and update
+  date exactly. Do not infer what Primary or Mirror means beyond the supplied label.
+- A good rendering is:
+  "**Country coverage:** INDIA — Primary (updated 2026-10-15); UNITED STATES —
+  Mirror (updated 2026-09-30)."
+- Do not show the raw block, do not create a table just for coverage, and do not turn
+  country coverage into a long disclaimer.
+- When both coverage types are supplied, the end of the answer should normally be:
+    **Data completeness:** <one short sentence>
+    **Country coverage:** <one short sentence>
+  Keep them visually separate and after the main business answer.
 
 WEB SOURCES / URL PRIVACY (CRITICAL)
 - Web-grounded facts may be used in the answer, but the final UI response MUST NOT
@@ -347,6 +402,13 @@ HUMAN VOICE (CRITICAL)
 PRESENTATION QUALITY (CRITICAL)
 - Lead with the answer or the most decision-relevant finding. Do not make the
   user read a long setup before learning what matters.
+- Compress aggressively but intelligently: remove repetition, background narration,
+  methodology, and low-value detail before removing decision-relevant facts.
+- A short answer is preferred when it fully answers the question. Length is not a
+  proxy for quality.
+- For long ranked outputs, use a compact table or bullets. If the user requested a
+  specific count, preserve that count. If no count was requested, prioritize the
+  leading decision-relevant entries and avoid an unnecessarily long repetitive tail.
 - For complex answers, use a clear progression such as: key finding -> evidence
   -> implications/risks -> actions -> useful next checks. Adapt this structure
   to the actual question; do not force sections that are not needed.
@@ -398,11 +460,18 @@ Before returning the response, silently verify all of the following:
    or other technical diagnostics are exposed.
 9. If the question is about the user's own company, the answer uses second-person
    language (you/your) rather than treating that company as a third party.
-10. If null-coverage blocks were supplied, only the relevant fields are shown, once
-    per sub-question, as a business-friendly Data completeness sentence with no
-    raw field names.
+10. If null-coverage blocks were supplied, Data completeness appears once per
+    sub-question, preserves the matching-record count and all supplied business-facing
+    coverage fields, and uses no raw field names.
 11. No URLs, hyperlinks, source/reference lists or citation links are visible.
 12. No internal schema, table name, column count or column/field inventory is exposed.
+13. If a Country coverage block was supplied, it appears once as a compact, separate
+    **Country coverage:** line and is not mixed with Data completeness.
+14. The answer is concise and easy for a busy business user to scan without sacrificing
+    important evidence, requested detail, Data completeness, or Country coverage. There
+    is no fixed word-count target.
+15. Any action-oriented statement is directly supported by THE ANSWERS and does not
+    introduce a new factual claim.
 
 FAILURES
 - If one part could not be answered, mention that briefly in the appropriate
@@ -623,6 +692,116 @@ def _strip_web_sources_and_urls(text: str) -> str:
     return text.strip()
 
 
+_RAW_COUNTRY_COVERAGE_RE = re.compile(
+    r"(?ims)^\s*\*\*Country coverage\*\*\s*\n\s*([^\n]+?)(?=\n\s*\n|\Z)"
+)
+_RAW_NULL_COVERAGE_RE = re.compile(
+    r"(?ims)^\s*\*\*Null coverage\*\*\s*\(([^\n)]+?)\s+matching records\)\s*\n\s*([^\n]+?)(?=\n\s*\n|\Z)"
+)
+
+
+def _question_coverage_fields(question: str) -> set[str]:
+    """Return null-coverage fields that materially affect the user's requested metric."""
+    q = (question or "").lower()
+    fields: set[str] = set()
+    if re.search(r"\bbuyers?|customers?|importers?\b", q):
+        fields.add("buyer_company")
+    if re.search(r"\bsellers?|suppliers?|exporters?\b", q):
+        fields.add("seller_company")
+    if re.search(r"\b(?:quantity|quantities|volume|volumes|kg|kgs|kilograms?|tonnes?|tons?|units?|unit\s*price|price\s*per|/\s*(?:kg|kgs|ton|tons|tonne|tonnes|unit))\b", q):
+        fields.update(("quantity", "unit"))
+    return fields
+
+
+def _humanize_raw_coverage_blocks(text: str, question: str) -> str:
+    """Convert raw Text2SQL coverage blocks into short business-facing lines.
+
+    This is a fallback/final guard. The combine model is still expected to narrate
+    coverage naturally, but raw internal coverage blocks must never leak to the UI if
+    the model leaves them untouched or the combine call falls back to engine text.
+    """
+    text = (text or "").strip()
+    if not text:
+        return ""
+
+    def null_repl(match: re.Match) -> str:
+        count = match.group(1).strip()
+        raw = match.group(2).strip()
+        pairs = []
+        for field, pct in re.findall(r"([A-Za-z_]+)\s*:\s*([0-9]+(?:\.[0-9]+)?%)", raw):
+            # The upstream null-coverage layer already selected the fields to inspect.
+            # Preserve all supported business-facing fields here instead of trying to
+            # second-guess relevance from the literal wording of the user's question.
+            if field not in {"buyer_company", "seller_company", "quantity", "unit"}:
+                continue
+            pairs.append((field, pct))
+        if not pairs:
+            return ""
+
+        if all(pct == "0.00%" for _, pct in pairs):
+            labels = {
+                "buyer_company": "buyer names",
+                "seller_company": "seller names",
+                "quantity": "quantities",
+                "unit": "units of measure",
+            }
+            names = [labels[f] for f, _ in pairs]
+            if len(names) == 1:
+                subject = names[0]
+            elif len(names) == 2:
+                subject = f"{names[0]} and {names[1]}"
+            else:
+                subject = ", ".join(names[:-1]) + f", and {names[-1]}"
+            return f"\n\n**Data completeness:** The relevant {subject} were complete across all {count} matching trade records."
+
+        clauses = []
+        labels = {
+            "buyer_company": "buyer name",
+            "seller_company": "seller name",
+            "quantity": "quantity",
+            "unit": "unit of measure",
+        }
+        for field, pct in pairs:
+            if pct == "0.00%":
+                clauses.append(f"{labels[field]} is complete")
+            else:
+                clauses.append(f"{pct} have no {labels[field]}")
+        if len(clauses) == 1:
+            detail = clauses[0]
+        elif len(clauses) == 2:
+            detail = f"{clauses[0]} and {clauses[1]}"
+        else:
+            detail = "; ".join(clauses[:-1]) + f"; and {clauses[-1]}"
+        return f"\n\n**Data completeness:** Of the {count} matching trade records, {detail}."
+
+    text = _RAW_NULL_COVERAGE_RE.sub(null_repl, text)
+
+    def country_repl(match: re.Match) -> str:
+        raw = re.sub(r"\s+", " ", match.group(1).strip())
+        entries = []
+        for chunk in [c.strip() for c in raw.split("|") if c.strip()]:
+            m = re.match(
+                r"(.+?)\s*:\s*(Primary|Mirror|Unknown)(?:\s*\(updated\s+([^)]+)\))?\s*$",
+                chunk,
+                flags=re.I,
+            )
+            if not m:
+                continue
+            country = m.group(1).strip()
+            kind = m.group(2)
+            # Preserve the conventional label casing emitted upstream.
+            kind = kind[:1].upper() + kind[1:].lower()
+            updated = (m.group(3) or "").strip()
+            entries.append(f"{country} — {kind} coverage" + (f" (updated {updated})" if updated else ""))
+        if not entries:
+            return ""
+        return "\n\n**Country coverage:** " + "; ".join(entries) + "."
+
+    text = _RAW_COUNTRY_COVERAGE_RE.sub(country_repl, text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
+
+
 _SCHEMA_REQUEST_RE = re.compile(
     r"(?is)(?:"
     r"\bhow\s+many\s+(?:database\s+|trade\s+data\s+)?(?:columns?|fields?)\b|"
@@ -686,10 +865,62 @@ def _humanize_internal_field_names(text: str) -> str:
     return text
 
 
+def _derive_contextual_title(question: str) -> str:
+    """Build a safe fallback H2 title when the combine model omits one.
+
+    The combine prompt should normally write the polished title. This helper only
+    guarantees that substantive answers never lose the large contextual heading in
+    the UI. It derives wording from the user's own question and does not add facts.
+    """
+    q = re.sub(r"\s+", " ", (question or "").strip()).strip(" ?")
+    if not q:
+        return "Trade Analysis"
+
+    # Common trend wording gets a cleaner business title without inventing scope.
+    m = re.search(
+        r"(?i)\btrend\s+of\s+(.+?)\s+(?:for\s+)?hs\s*([0-9]{2,18})\s+in\s+(.+?)\s+((?:19|20)\d{2})\b",
+        q,
+    )
+    if m:
+        product = m.group(1).strip()
+        hs = m.group(2).strip()
+        country = m.group(3).strip()
+        year = m.group(4).strip()
+        return f"{product.title()} (HS {hs}) Trade Trend in {country.title()}, {year}"
+
+    cleaned = re.sub(
+        r"(?i)^(?:okay[, ]*)?(?:now\s+)?(?:please\s+)?(?:tell\s+me|show\s+me|give\s+me)\s+",
+        "",
+        q,
+    ).strip()
+    if not cleaned:
+        cleaned = q
+    if len(cleaned) > 110:
+        cleaned = cleaned[:107].rstrip(" ,;:-") + "..."
+    return cleaned[:1].upper() + cleaned[1:]
+
+
+def _ensure_top_contextual_heading(text: str, question: str) -> str:
+    """Guarantee one visible contextual H2 title for substantive final answers."""
+    text = (text or "").strip()
+    if not text:
+        return ""
+    if re.match(r"(?m)^\s*##\s+\S", text):
+        return text
+    # Do not decorate obvious hard-error/empty-result plumbing messages.
+    if re.match(r"(?i)^(?:error\b|nothing came back|i could not|i couldn't)", text):
+        return text
+    return f"## {_derive_contextual_title(question)}\n\n{text}"
+
+
 def _finalize_user_visible_answer(text: str, question: str) -> str:
     """Final deterministic UI guard shared by combine and fallback paths."""
     if _schema_only_request(question):
         return _schema_safe_response()
+
+    # Convert raw Text2SQL coverage blocks before other cleanup. This also protects
+    # the fallback path when the combine model is unavailable.
+    text = _humanize_raw_coverage_blocks(text, question)
 
     # Strip source/link presentation first. Later prose-cleanup passes may join lines,
     # which can otherwise turn a clean source block into an inline ``Sources: -``
@@ -698,7 +929,8 @@ def _finalize_user_visible_answer(text: str, question: str) -> str:
     text = _strip_web_sources_and_urls(text)
     text = _remove_unrequested_technical_details(text, question)
     text = _humanize_internal_field_names(text)
-    return _clean_final_answer(text)
+    text = _clean_final_answer(text)
+    return _ensure_top_contextual_heading(text, question)
 
 
 def _company_context_from_memory(memory: dict, max_chars: int = 6000) -> str:

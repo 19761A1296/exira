@@ -22,18 +22,20 @@ Add ?debug=true to get full traces (SQL, prompts, flow) in views.
 No authentication yet: the API trusts the user_id it is given.
 """
 
+import hmac
 import os
+import traceback
 from contextlib import asynccontextmanager
 from typing import Optional
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, Header, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from pathlib import Path
 from pydantic import BaseModel, Field
 
 from database import info_database as db
-from exira_core import onboarding, workspace as ws
+from exira_core import bot_chat, onboarding, workspace as ws
 from exira_core.kv import KV
 from exira_core.state import (
     UserError, WorkspaceNotFound, create_workspace, delete_workspace, read_only, use_state, workspace,
@@ -271,6 +273,47 @@ def change_scope(wid: str, body: ScopeBody, wait: float = Wait, debug: bool = De
 
 
 # ───────────────────────── chat ─────────────────────────
+
+class ChatBody(BaseModel):
+    user_id: str = Field(..., examples=["baxter_user_001"])
+    company_id: int = Field(..., description="An existing company of this user (onboarding is separate)",
+                            examples=[1])
+    session_id: Optional[int] = Field(None, description="Empty = start a new session; the response returns its id")
+    message: Optional[str] = Field(None, description="The question, or the user's pick when the bot asked back",
+                                   examples=["Who are the top buyers of coffee in Germany?"])
+    message_type: str = Field("typed", description="typed | suggestion | clarification | hs_pick")
+    hs_code: Optional[str] = Field(None, description="Optional HS code for this question; skips the HS picker",
+                                   examples=["0901"])
+    end_session: bool = Field(False, description="true = save the session summary and close the session")
+
+
+def _check_api_key(x_api_key: Optional[str]):
+    expected = os.getenv("EXIRA_API_KEY", "").strip()
+    if not expected:
+        raise HTTPException(503, "EXIRA_API_KEY is not set on the server.")
+    if not x_api_key or not hmac.compare_digest(x_api_key, expected):
+        raise HTTPException(401, "Invalid or missing X-API-Key.")
+
+
+@app.post("/chat", tags=["website"], summary="One call per message: answer + charts (for the main website)",
+          description=(
+              "Header `X-API-Key` is required. Waits for the full answer (allow up to ~3 minutes).\n\n"
+              "`status` is answered | needs_hs_pick | needs_clarification | session_ended | error. "
+              "For needs_hs_pick send the pick back with message_type=hs_pick; for needs_clarification "
+              "send it with message_type=clarification. Always send back the returned session_id."))
+def website_chat(body: ChatBody, x_api_key: Optional[str] = Header(None),
+                 debug: bool = Query(False, description="Add full traces (SQL, prompts) under `debug`")):
+    _check_api_key(x_api_key)
+    try:
+        return bot_chat.chat(user_id=body.user_id, company_id=body.company_id, message=body.message,
+                             session_id=body.session_id, message_type=body.message_type,
+                             hs_code=body.hs_code, end_session=body.end_session, debug=debug)
+    except bot_chat.ChatError as exc:
+        raise HTTPException(exc.status, exc.message)
+    except Exception as exc:
+        traceback.print_exc()
+        raise HTTPException(500, f"{type(exc).__name__}: {exc}")
+
 
 @app.post("/workspaces/{wid}/messages", tags=["chat"], summary="Send a message (runs the full pipeline)")
 def send_message(wid: str, body: MessageBody, wait: float = Wait, debug: bool = Debug):
