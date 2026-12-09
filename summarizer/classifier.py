@@ -1,5 +1,5 @@
 # summarizer/classifier.py
-import os, json, requests
+import os, json, re, requests
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -23,7 +23,10 @@ WEB - the live internet. Use it when essential evidence lies outside the customs
 records and user profile: tariffs, regulations, sanctions, FTAs, preference
 schemes, certifications, current policy, current events, external industry
 information, and strategic questions that cannot be answered from trade records
-alone.
+alone. Also use WEB for short explanatory/definition questions about trade or
+business-analysis concepts when no shipment calculation is being requested, such as
+"what is trend?", "what is growth?", "what does market share mean?", or
+"explain seasonality".
 
 IMPORTANT:
 Do not route something to WEB merely because it is phrased as a recommendation,
@@ -101,7 +104,9 @@ This includes:
 - country comparisons
 - identifying commercially attractive markets from shipment behaviour
 
-WEB = questions requiring information outside the shipment records.
+WEB = questions requiring information outside the shipment records, including
+general explanations of trade/business concepts that do not need a database
+calculation.
 
 This includes:
 - tariffs and duties
@@ -114,6 +119,9 @@ This includes:
 - current policy
 - current events
 - external industry facts
+- short definitions/explanations of trade/business concepts (trend, growth, demand,
+  market share, concentration, competition, seasonality, average price, HS code, etc.)
+  when the user is asking what the concept means rather than asking to calculate it
 - strategic recommendations that cannot be resolved from trade records alone
 
 Do not classify based on wording.
@@ -128,6 +136,9 @@ MORE EXAMPLES
   "what is the average price of HS 610910"                -> TRADE
   "how much did we export last year"                      -> TRADE
   "who owns ZHEJIANG TEXTILE"                             -> WEB
+  "what is trend?"                                          -> WEB
+  "what is growth?"                                         -> WEB
+  "what does market share mean?"                            -> WEB
 
 RULES
 
@@ -233,7 +244,10 @@ WEB - the live internet. Use it when essential evidence lies outside the customs
 records and user profile: tariffs, regulations, sanctions, FTAs, preference
 schemes, certifications, current policy, current events, external industry
 information, and strategic questions that cannot be answered from trade records
-alone.
+alone. Also use WEB for short explanatory/definition questions about trade or
+business-analysis concepts when no shipment calculation is being requested, such as
+"what is trend?", "what is growth?", "what does market share mean?", or
+"explain seasonality".
 
 IMPORTANT:
 Do not route something to WEB merely because it is phrased as a recommendation,
@@ -304,7 +318,9 @@ This includes:
 - country comparisons
 - identifying commercially attractive markets from shipment behaviour
 
-WEB = questions requiring information outside the shipment records.
+WEB = questions requiring information outside the shipment records, including
+general explanations of trade/business concepts that do not need a database
+calculation.
 
 This includes:
 - tariffs and duties
@@ -317,6 +333,9 @@ This includes:
 - current policy
 - current events
 - external industry facts
+- short definitions/explanations of trade/business concepts (trend, growth, demand,
+  market share, concentration, competition, seasonality, average price, HS code, etc.)
+  when the user is asking what the concept means rather than asking to calculate it
 - strategic recommendations that cannot be resolved from trade records alone
 
 Do not classify based on wording.
@@ -478,6 +497,63 @@ ROUTES = {"TRADE", "PERSONAL", "WEB"}
 PRINT_TAGS = (os.getenv("PRINT_TAGS", "1") or "").strip() not in {"0", "false", "False", ""}
 
 
+_TRADE_CONCEPT_TERMS = (
+    "growth rate", "market share", "average price", "unit price", "trade value",
+    "shipment value", "buyer concentration", "supplier concentration",
+    "trade deficit", "trade surplus", "lead time", "landed cost",
+    "shipment frequency", "price trend", "year over year", "month over month",
+    "trend", "growth", "demand", "supply", "concentration", "competition",
+    "seasonality", "momentum", "acceleration", "volatility", "volume", "buyer",
+    "supplier", "importer", "exporter", "hs code", "tariff", "duty", "customs",
+    "port", "transshipment", "transhipment", "sourcing", "procurement",
+    "retention", "churn", "reactivation", "market size", "cagr", "yoy", "mom",
+    "hhi", "freight"
+)
+
+_CONCEPT_PREFIX_RE = re.compile(
+    r"(?i)^\s*(?:(?:by\s+the\s+way|btw|okay|ok|so|well|generally|in\s+general)\s*[,\-:]?\s*)*"
+)
+
+
+def _strip_concept_prefix(question: str) -> str:
+    text = re.sub(r"\s+", " ", (question or "").strip())
+    previous = None
+    while text != previous:
+        previous = text
+        text = _CONCEPT_PREFIX_RE.sub("", text).strip()
+    return text
+
+
+def _is_trade_concept_definition(question: str) -> bool:
+    raw = _strip_concept_prefix(question)
+    if not raw:
+        return False
+
+    # Strong marker emitted by Analyzer for concept-only questions.
+    if re.match(r'(?i)^explain\s+the\s+trade/business\s+concept\s+["\']?.+?["\']?\s+in\s+plain\s+language[.!?]?$', raw):
+        return True
+
+    text = raw.strip().rstrip("?.! ").casefold()
+    generic_suffixes = (
+        "", " in trade", " in business", " in trade analysis", " in business analysis",
+        " in trade/business analysis", " for trade", " for business"
+    )
+    for term in sorted(_TRADE_CONCEPT_TERMS, key=len, reverse=True):
+        esc = re.escape(term)
+        templates = (
+            rf"what\s+is\s+(?:a\s+|an\s+)?{esc}",
+            rf"what's\s+(?:a\s+|an\s+)?{esc}",
+            rf"define\s+{esc}",
+            rf"explain\s+{esc}",
+            rf"what\s+does\s+{esc}\s+mean",
+            rf"meaning\s+of\s+{esc}",
+        )
+        for base in templates:
+            if any(re.fullmatch(base + re.escape(suffix), text) for suffix in generic_suffixes):
+                return True
+    return False
+
+
 def _memory_for_prompt(memory: dict) -> str:
     """Only the stable part of the memory, so the prompt does not change every
     turn. current_session_queries and the persona churn constantly and were
@@ -495,6 +571,10 @@ def classify_query(question: str, memory: dict) -> str:
     question = (question or "").strip()
     if not question:
         return "TRADE"
+
+    if _is_trade_concept_definition(question):
+        print(f"--- ROUTE WEB | {question[:]}")
+        return "WEB"
 
     prompt = PROMPT_ROUTE.format(
         memory=_memory_for_prompt(memory),
@@ -626,6 +706,14 @@ def tag_flow(flow: dict, memory: dict) -> dict:
             else:
                 missing.append(q)
 
+        # Definition/explanation nodes about trade concepts are WEB by policy,
+        # regardless of what the batch model returned.
+        for q in questions:
+            if _is_trade_concept_definition(q.get("text") or ""):
+                routes[q["id"]] = "WEB"
+                if q in missing:
+                    missing.remove(q)
+
         # anything the batch skipped or mangled, classify on its own
         for q in missing:
             print(f"tag_flow: {q['id']} missing from the batch reply, tagging alone")
@@ -641,6 +729,10 @@ def tag_flow(flow: dict, memory: dict) -> dict:
 def _apply_routes(flow: dict, routes: dict) -> dict:
     for q in flow.get("questions", []):
         q["route"] = routes.get(q["id"], "TRADE")
+        if q["route"] == "WEB" and _is_trade_concept_definition(q.get("text") or ""):
+            q["route_reason"] = "TRADE_CONCEPT_DEFINITION"
+        else:
+            q.pop("route_reason", None)
     flow["routes"] = {q["id"]: q["route"] for q in flow.get("questions", [])}
 
     if PRINT_TAGS:

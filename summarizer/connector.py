@@ -1469,13 +1469,18 @@ class FlowRun:
                 return {"text": (fn(question) if fn else "").strip(),
                         "pending": False, "needs_answer": False}
 
-            if route == "WEB" and self.multi:
-                # grounding comes from the TRADE nodes this one depends on
+            if route == "WEB" and (
+                self.multi or node.get("route_reason") == "TRADE_CONCEPT_DEFINITION"
+            ):
+                # Multi-node WEB questions use web directly because grounding comes
+                # from dependencies. Trade/business concept definitions also use web
+                # directly even in a single-node flow: they require an explanation,
+                # not a shipment-database computation.
                 fn = self.handlers.get("web")
                 return {"text": (fn(question) if fn else "").strip(),
                         "pending": False, "needs_answer": False}
 
-            # TRADE, and a single-node WEB flow: the engine runs first.
+            # TRADE, and other single-node WEB flows: the engine runs first.
             #
             # The full node is now made available to the trade handler so the
             # new Trade Mini Connector can read node["trade_decision"].
