@@ -38,7 +38,14 @@ from database import info_database as db
 from database.snowflake_db import companies_list, build_query, run_query
 from extraction.extracting_urls import get_company_information_links
 from reporting.report_generator import init_report, update_report, log_report
-from persona.tweaked_exira import build_and_save_persona, load_persona, persona_to_text
+from persona.tweaked_exira import (
+    build_and_save_persona,
+    load_persona,
+    persona_to_text,
+    save_persona,
+    update_persona_after_turn,
+)
+import question_runner as qr
 from summarizer.session_summarizer import query_summary, session_summary
 from summarizer.classifier import classify_query, tag_flow
 from summarizer.question_flow_builder import build_flow
@@ -625,9 +632,9 @@ def _plotly_layout(fig, title: str = "", horizontal: bool = False):
 # SESSION STATE
 # =========================================================
 
-def init_state():
+def init_state(d=None):
 
-    d = st.session_state
+    d = st.session_state if d is None else d
 
     d.setdefault("stage", "login")
 
@@ -833,7 +840,24 @@ def init_state():
 
 init_state()
 
-S = st.session_state
+# `S` is st.session_state on the UI thread and the running question's private
+# copy inside a worker thread (see question_runner.py), so a stopped question
+# never touches the real state.
+S = qr.SessionProxy()
+
+
+def _app_state_keys() -> frozenset:
+    defaults = {}
+    init_state(defaults)
+    return frozenset(defaults) | {"currency_context", "q_started"}
+
+
+# Keys a question run may read and write. UI-only keys (ui_job, ui_queue,
+# ui_stopped, widget keys) are never staged or committed.
+APP_STATE_KEYS = _app_state_keys()
+# Append-only and large: copied as a new list, items shared.
+SHALLOW_STATE_KEYS = ("turns",)
+QUEUE_LIMIT = 1          # questions waiting behind the running one
 
 
 def build_memory() -> dict:
@@ -2112,6 +2136,8 @@ def push_turn(
     trace=None
 ):
 
+    qr.checkpoint()
+
     # ⏱ Response timer (testing): clock starts when the user sends a message and is
     # stamped on the next answer that carries a trace. Stored in the trace, so it is
     # saved with the answer and shown again when the chat is reopened.
@@ -2268,7 +2294,7 @@ def record_query(
 
         except Exception as exc:
 
-            st.warning(
+            qr.warn(
                 f"Query summary failed: "
                 f"{exc}"
             )
@@ -2287,18 +2313,23 @@ def record_query(
 
         try:
 
-            S.persona = (
-                build_and_save_persona(
-                    S.session_id,
-                    S.persona_turns,
-                    recent_turns=1,
-                    persona=S.persona
-                )
+            # same as build_and_save_persona(), with the save held back until
+            # the question commits (a stopped question saves nothing)
+            S.persona = update_persona_after_turn(
+                persona=(
+                    S.persona
+                    if S.persona is not None
+                    else load_persona(S.session_id)
+                ),
+                messages_for_memory=S.persona_turns,
+                user_id=S.session_id,
+                recent_turns=1,
             )
+            qr.persist(save_persona, S.persona, S.session_id)
 
         except Exception as exc:
 
-            st.warning(
+            qr.warn(
                 f"Persona update failed: "
                 f"{exc}"
             )
@@ -2553,12 +2584,13 @@ def currency_display_response(resp: dict) -> dict:
 # ─────────────── handlers the connector calls ───────────────
 
 def ui_personal(question: str) -> str:
+    qr.step("profile")
     return answer_from_memory(question, build_memory())
 
 
 def ui_web(question: str) -> str:
-    with st.spinner("Looking this up on the web..."):
-        result = web_search(question, build_memory())
+    qr.step("web")
+    result = web_search(question, build_memory())
     S.last_web = result
     return as_context(result, "From the web")
 
@@ -2822,6 +2854,7 @@ def ui_trade(
     The complete Decision Layer result is attached to node["trade_decision"]
     before FlowRun starts.
     """
+    qr.step("trade")
 
     # HS resolution layer: where did this node's products come from? (WEB/PERSONAL
     # parents enable the web HS6 step). Reset to {} for nodes without context.
@@ -2951,6 +2984,20 @@ def ui_trade(
 FLOW_HANDLERS = {"personal": ui_personal, "trade": ui_trade, "web": ui_web}
 
 
+# The connector's final combine pass is "Writing the answer" in the progress
+# checklist. Wrapped here so summarizer/connector.py stays untouched; the step
+# is a no-op outside a question run.
+if not getattr(FlowRun._combine, "_exira_step", False):
+    _connector_combine = FlowRun._combine
+
+    def _combine_with_step(self):
+        qr.step("write")
+        return _connector_combine(self)
+
+    _combine_with_step._exira_step = True
+    FlowRun._combine = _combine_with_step
+
+
 # ─────────────── the flow ───────────────
 
 def last_assistant_text() -> str:
@@ -3009,11 +3056,12 @@ def finish_flow(out: dict):
         trace["currency"] = currency_trace(currency_ctx)
 
     trace = stamp_execution_context(trace)
+    qr.step("write")
     push_turn("assistant", out["answer"], trace)
     record_query(memory_entry(S.flow_text, S.flow_sent))
     capture(S.answers, S.flow_text, out["answer"], trace=trace)
     if S.session_id is not None:
-        db.save_answer(S.session_id, S.flow_text, out["answer"], trace=trace)
+        qr.persist(db.save_answer, S.session_id, S.flow_text, out["answer"], trace=trace)
 
 def resume_clarification(reply: str):
     """Send the user's clarification answer back into the paused node."""
@@ -3038,6 +3086,7 @@ def resume_clarification(reply: str):
     push_turn("user", chosen)
 
     try:
+        qr.step("trade")
         raw_resp = ENGINE.send(S.sid, currency_execution_text(chosen))
         parsed = consume(currency_display_response(raw_resp))
         if parsed["options"]:
@@ -3080,6 +3129,7 @@ def resume_clarification(reply: str):
 
 def start_flow(text: str, sent: str, memory: dict):
     """Build, classify, apply trade decisions, and start a flow."""
+    qr.step("plan")
 
     # Existing Flow Builder + high-level classifier.
     flow = tag_flow(
@@ -3119,6 +3169,7 @@ def start_flow(text: str, sent: str, memory: dict):
     # TRADE nodes receive trade_decision and, for DIRECT decisions,
     # trade_executor = TEXT2SQL or THINKING.
     flow = attach_trade_decisions(flow)
+    qr.plan_steps(n.get("route") or "TRADE" for n in flow.get("questions", []))
 
     # Temporary debug output while integrating the new architecture.
     print("\n===== TRADE DECISIONS =====")
@@ -3211,6 +3262,7 @@ def handle_message(text: str, from_list: bool = False):
         return
     if S.selecting:
         try:
+            qr.step("trade")
             raw_resp = ENGINE.send(S.sid, currency_execution_text(text))
             apply_engine_response(currency_display_response(raw_resp))
         except Exception as exc:
@@ -3224,6 +3276,7 @@ def handle_message(text: str, from_list: bool = False):
                 push_turn("assistant", f"Error: {exc}")
         return
 
+    qr.step("understand")
     memory = build_memory()
 
     # ---- deterministic HS-scope recall ----
@@ -3371,7 +3424,7 @@ def run_confirm(
                 answer_text
             )
             if S.session_id is not None:
-                db.save_answer(S.session_id, last_user, answer_text, trace=(S.turns[-1].get("trace") if S.turns else None))
+                qr.persist(db.save_answer, S.session_id, last_user, answer_text, trace=(S.turns[-1].get("trace") if S.turns else None))
 
 
 def remember_hs(
@@ -3688,6 +3741,7 @@ def open_company(company_id: int):
     S.persona = None
     S.answers = []
     S.turns = []
+    clear_question_ui()
     S.append_queries = []
     S.scope_label = ""
     S.scope_history = []
@@ -3719,6 +3773,7 @@ def resume_session(session_id: int):
     # rebuild the chat window from the stored question/answer pairs
     S.answers = db.get_answers(session_id)
     S.turns = []
+    clear_question_ui()
     for item in S.answers:
         if item.get("question"):
             push_turn("user", item["question"])
@@ -3911,6 +3966,7 @@ def page_session_picker():
             S.persona = None
             S.answers = []
             S.turns = []
+            clear_question_ui()
             S.append_queries = []
             S.scope_label = ""
             S.scope_history = []
@@ -4070,12 +4126,12 @@ def sidebar():
                     marker = " ← current" if i == len(S.scope_history) else ""
                     st.write(f"{i}. {scope_name}{marker}")
 
-        if st.button("⇄ Switch session", use_container_width=True):
+        if st.button("⇄ Switch session", use_container_width=True, disabled=questions_busy(), help=("Wait for the running question to finish, or stop it." if questions_busy() else None)):
             S.sessions = db.list_sessions(S.company_id)
             S.stage = "session_picker"
             st.rerun()
 
-        if st.button("⇄ Change HS / product scope", use_container_width=True):
+        if st.button("⇄ Change HS / product scope", use_container_width=True, disabled=questions_busy(), help=("Wait for the running question to finish, or stop it." if questions_busy() else None)):
             S.show_hs_panel = not S.show_hs_panel
 
         if S.show_hs_panel:
@@ -4090,13 +4146,14 @@ def sidebar():
                         f"HS {c['code']} · {c['domain']}",
                         key=f"sw_{c['code']}",
                         use_container_width=True,
+                        disabled=questions_busy(), help=("Wait for the running question to finish, or stop it." if questions_busy() else None),
                     ):
                         switch_scope(c["code"])
                         st.rerun()
 
                 other = st.text_input("Other code or product", key="sw_other").strip()
 
-                if st.button("Use this scope", key="sw_go", use_container_width=True) and other:
+                if st.button("Use this scope", key="sw_go", use_container_width=True, disabled=questions_busy(), help=("Wait for the running question to finish, or stop it." if questions_busy() else None)) and other:
                     switch_scope(other)
                     st.rerun()
 
@@ -4186,7 +4243,7 @@ def sidebar():
 
         st.divider()
 
-        if st.button("End session & save", type="primary", use_container_width=True):
+        if st.button("End session & save", type="primary", use_container_width=True, disabled=questions_busy(), help=("Wait for the running question to finish, or stop it." if questions_busy() else None)):
             end_session()
             st.rerun()
 
@@ -4802,10 +4859,202 @@ def render_trace(trace: dict):
 
 
 # =========================================================
+# QUESTION RUNS: stop, queue, progress checklist
+# =========================================================
+#
+# One question runs in a worker thread (question_runner.py) and QUEUE_LIMIT more
+# can wait behind it. A run only lands in the chat, the queries, the captured
+# answers, the persona and the database when it finishes. Stop throws it away.
+
+STEPPER_CSS = """
+<style>
+.exira-steps{list-style:none;margin:.1rem 0 0;padding:0}
+.exira-steps li{display:flex;align-items:center;gap:.55rem;font-size:.92rem;padding:.18rem 0;color:#9a9ca3}
+.exira-steps li.done{color:#2E7D4F}
+.exira-steps li.current{color:inherit;font-weight:500}
+.exira-steps .ico{width:1.05rem;height:1.05rem;flex:0 0 1.05rem;display:inline-flex;align-items:center;justify-content:center;font-size:.8rem}
+.exira-steps li.pending .ico{border:1.5px solid #c9cbd0;border-radius:50%}
+.exira-steps li.done .ico{background:#2E7D4F;color:#fff;border-radius:50%}
+.exira-steps li.current .ico{border:2px solid #d9dce1;border-top-color:#1F7A8C;border-radius:50%;animation:exira-spin .8s linear infinite}
+@keyframes exira-spin{to{transform:rotate(360deg)}}
+.exira-steps-meta{font-size:.75rem;color:#9a9ca3;margin-top:.35rem}
+.exira-stopped-q{color:#9a9ca3;text-decoration:line-through;text-decoration-color:#c9cbd0}
+.exira-stopped-note{font-size:.75rem;color:#9a9ca3;margin-top:.2rem}
+.exira-queue-kicker{font-size:.72rem;text-transform:uppercase;letter-spacing:.04em;color:#9a9ca3}
+[data-testid="stSidebar"] button:disabled{opacity:.4;cursor:not-allowed}
+</style>
+"""
+
+
+def _current_job():
+    return S.get("ui_job")
+
+
+def _question_queue() -> list:
+    return S.setdefault("ui_queue", [])
+
+
+def _awaiting_user() -> bool:
+    """The last answer is waiting on an HS pick, a clarification or a confirm."""
+    return bool(S.selecting or S.pending_clarify or S.pending_confirm)
+
+
+def questions_busy() -> bool:
+    return _current_job() is not None or bool(S.get("ui_queue"))
+
+
+def _run_question(job):
+    """Worker-thread body: exactly what the old synchronous path did."""
+    if job.push_user:
+        push_turn("user", job.text)
+    handle_message(job.text, from_list=job.from_list)
+
+
+def _start_question(text: str, from_list: bool = False, push_user: bool = True):
+    kind = "answer" if (S.selecting or S.pending_clarify) else "question"
+    ensure_engine_session()          # a fresh engine session is not part of the run
+    job = qr.Job(text, from_list=from_list, push_user=push_user, kind=kind)
+    S.ui_job = qr.start(job, _run_question,
+                        keys=APP_STATE_KEYS, shallow=SHALLOW_STATE_KEYS)
+
+
+def submit_question(text: str, from_list: bool = False, push_user: bool = True) -> bool:
+    """Run now, or queue behind the running question. False when the queue is full."""
+    text = (text or "").strip()
+    if not text:
+        return False
+    item = {"text": text, "from_list": from_list, "push_user": push_user}
+    queue = _question_queue()
+
+    # An HS pick / clarification answer goes straight in: it resumes the paused
+    # question, and anything queued waits for that to finish.
+    if _current_job() is None and (_awaiting_user() or not queue):
+        _start_question(**item)
+        return True
+
+    if len(queue) >= QUEUE_LIMIT:
+        st.toast("One question is already waiting. Wait for this answer or stop it.")
+        return False
+
+    queue.append(item)
+    return True
+
+
+def pump_questions():
+    """UI thread, top of every chat run: fold in a finished run, start the next."""
+    job = _current_job()
+    if job is not None and job.status != "running":
+        S.ui_job = None
+        qr.commit(job, keys=APP_STATE_KEYS)
+        if job.status == "failed":
+            push_turn("assistant", f"Error: {job.error}")
+        for message in job.warnings:
+            st.toast(message)
+        job = None
+
+    if job is None and _question_queue() and not _awaiting_user():
+        _start_question(**_question_queue().pop(0))
+
+
+def stop_question():
+    job = _current_job()
+    if job is None:
+        return
+    qr.stop(job)
+    S.ui_job = None
+    S.setdefault("ui_stopped", []).append(
+        {"session_id": S.session_id, "at": len(S.turns), "text": job.text}
+    )
+
+
+def clear_question_ui():
+    """New or reopened chat: drop display-only stop notes and the queue."""
+    S.ui_stopped = []
+    S.ui_queue = []
+
+
+def _stopped_notes_at(position: int) -> list:
+    return [
+        n for n in (S.get("ui_stopped") or [])
+        if n.get("session_id") == S.session_id and n.get("at") == position
+    ]
+
+
+def render_stopped(note: dict):
+    with st.chat_message("user", avatar="👤"):
+        st.markdown(
+            f'<div class="exira-stopped-q">{html.escape(note["text"])}</div>'
+            '<div class="exira-stopped-note">■ Stopped · not saved</div>',
+            unsafe_allow_html=True,
+        )
+
+
+def _stepper_html(job) -> str:
+    icons = {"done": "✓", "current": "", "pending": ""}
+    items = "".join(
+        f'<li class="{s["state"]}"><span class="ico">{icons[s["state"]]}</span>'
+        f'{html.escape(s["label"])}</li>'
+        for s in job.view()
+    )
+    seconds = int(job.elapsed())
+    return (
+        STEPPER_CSS
+        + f'<ol class="exira-steps">{items}</ol>'
+        + f'<div class="exira-steps-meta">{seconds // 60:02d}:{seconds % 60:02d}</div>'
+    )
+
+
+@st.fragment(run_every=0.75)
+def live_question():
+    """Redraws only the running question, so the rest of the page stays usable."""
+    job = _current_job()
+    if job is None:
+        return
+    if job.status != "running":
+        st.rerun()                   # whole page: commit and show the answer
+        return
+
+    with st.chat_message("user", avatar="👤"):
+        st.write(job.text)
+
+    with st.chat_message("assistant", avatar="🤖"):
+        left, right = st.columns([6, 1], vertical_alignment="top")
+        with left:
+            st.markdown(_stepper_html(job), unsafe_allow_html=True)
+        with right:
+            if st.button("■ Stop", key=f"stop_{job.id}",
+                         help="Stop this question. Nothing from it is saved."):
+                stop_question()
+                st.rerun()
+
+
+def render_queue():
+    queue = _question_queue()
+    if not queue:
+        return
+    held = _awaiting_user() and _current_job() is None
+    kicker = "On hold · answer the question above first" if held else "Up next"
+    for i, item in enumerate(list(queue)):
+        with st.container(border=True):
+            left, right = st.columns([6, 1], vertical_alignment="center")
+            left.markdown(
+                STEPPER_CSS
+                + f'<div class="exira-queue-kicker">{kicker}</div>'
+                + html.escape(item["text"]),
+                unsafe_allow_html=True,
+            )
+            if right.button("Remove", key=f"rmq_{i}_{abs(hash(item['text'])) % 10**8}"):
+                if i < len(queue):
+                    queue.pop(i)
+                st.rerun()
+
+
+# =========================================================
 # CHAT PAGE
 # =========================================================
 
 def page_chat():
+    pump_questions()
     sidebar()
 
     _hero(
@@ -4820,7 +5069,10 @@ def page_chat():
             "Run `python -m pip install plotly` for the premium chart renderer."
         )
 
-    for turn in S.turns:
+    for position, turn in enumerate(S.turns):
+        for note in _stopped_notes_at(position):
+            render_stopped(note)
+
         if turn["role"] == "system":
             st.markdown(
                 '<div style="text-align:center;color:#808185;font-size:.73rem;margin:.45rem 0;">'
@@ -4847,18 +5099,26 @@ def page_chat():
             else:
                 st.write(turn["content"])
 
-    if S.pending_clarify:
+    for note in _stopped_notes_at(len(S.turns)):
+        render_stopped(note)
+
+    running = _current_job() is not None
+    if running:
+        live_question()
+    render_queue()
+
+    if S.pending_clarify and not running:
         with st.container(border=True):
             st.markdown("**Pick one, or type your own answer below**")
             st.markdown("<div class='clarify-zone'>", unsafe_allow_html=True)
             for i, opt in enumerate(S.pending_clarify["options"], 1):
                 if st.button(f"{i}.  {opt}", key=f"clar_{len(S.turns)}_{i}",
                              use_container_width=True):
-                    S.pending_input = (opt, False)
+                    submit_question(opt, from_list=False, push_user=False)
                     st.rerun()
             st.markdown("</div>", unsafe_allow_html=True)
 
-    if S.options and not S.pending_clarify:
+    if S.options and not S.pending_clarify and not running:
         st.markdown(
             '<div class="suggest-title">'
             + ("Select an HS domain" if S.selecting else "Suggested next questions")
@@ -4873,42 +5133,32 @@ def page_chat():
                 key=f"opt_{len(S.turns)}_{i}",
                 use_container_width=True,
             ):
-                push_turn("user", opt)
-                S.pending_input = (opt, not S.selecting)
+                submit_question(opt, from_list=not S.selecting, push_user=True)
                 st.rerun()
 
-    if S.selecting:
+    queue_full = running and len(_question_queue()) >= QUEUE_LIMIT
+    if queue_full:
+        placeholder = "One question is waiting. Wait for this answer or stop it."
+    elif running:
+        placeholder = "Ask your next question. It waits until this answer is done."
+    elif S.selecting:
         placeholder = "Pick a domain above, or type HS codes like: HS 52, 61"
     elif S.pending_clarify:
         placeholder = "Pick an option above, or type your own answer…"
     else:
         placeholder = "Ask EXIRA a trade question…"
 
-    typed = st.chat_input(placeholder)
+    typed = st.chat_input(placeholder, disabled=queue_full)
 
     if typed:
-        push_turn("user", typed)
-        S.pending_input = (typed, False)
+        submit_question(typed, from_list=False, push_user=True)
         st.rerun()
 
+    # anything still handed over the old way
     if S.pending_input:
         text, from_list = S.pending_input
         S.pending_input = None
-
-        analysis_slot = st.empty()
-        analysis_slot.markdown(
-            '<div class="exira-analysis-card">'
-            '<span class="exira-analysis-pulse"></span>'
-            '<div>'
-            '<div class="exira-analysis-title">EXIRA is analyzing your request…</div>'
-            '<div class="exira-analysis-sub">Using your existing routing, context and trade-analysis pipeline.</div>'
-            '</div>'
-            '</div>',
-            unsafe_allow_html=True,
-        )
-
-        handle_message(text, from_list=from_list)
-        analysis_slot.empty()
+        submit_question(text, from_list=from_list, push_user=True)
         st.rerun()
 
 
