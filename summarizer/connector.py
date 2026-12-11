@@ -1015,6 +1015,87 @@ def _ensure_top_contextual_heading(text: str, question: str) -> str:
     return f"## {_derive_contextual_title(question)}\n\n{text}"
 
 
+
+_TERMINAL_R_WORD_RE = re.compile(r"\b[A-Za-z][A-Za-z'-]{2,}\b")
+
+def _restore_dropped_terminal_r_from_sources(text: str, source_answers: str) -> str:
+    """Restore a terminal ``r`` only when the exact full word exists upstream.
+
+    This is a conservative presentation guard for an observed connector-model typo
+    where ordinary words such as ``Over`` / ``October`` / ``September`` occasionally
+    arrive in the polished final answer as ``Ove`` / ``Octobe`` / ``Septembe``.
+
+    The guard never guesses from a dictionary and never invents a spelling. A repair
+    is eligible only when:
+      * the source answers contain the exact same token plus a final ``r``;
+      * the shortened token itself is not present in the source answers; and
+      * exactly one source token maps to that shortened form.
+
+    This keeps company names, ports, products, HS codes and numbers untouched.
+    """
+    text = str(text or "")
+    source_answers = str(source_answers or "")
+    if not text or not source_answers:
+        return text
+
+    source_tokens = _TERMINAL_R_WORD_RE.findall(source_answers)
+    source_lower = {token.casefold() for token in source_tokens}
+
+    candidates = {}
+    ambiguous = set()
+    for token in source_tokens:
+        low = token.casefold()
+        if len(token) < 4 or not low.endswith("r"):
+            continue
+        short = low[:-1]
+        if short in source_lower:
+            continue
+        previous = candidates.get(short)
+        if previous is None:
+            candidates[short] = token
+        elif previous.casefold() != low:
+            ambiguous.add(short)
+
+    for short in ambiguous:
+        candidates.pop(short, None)
+
+    if not candidates:
+        return text
+
+    repaired = []
+
+    def repl(match: re.Match) -> str:
+        token = match.group(0)
+        full = candidates.get(token.casefold())
+        if not full:
+            return token
+
+        # Preserve the final answer's casing style while restoring only the r.
+        if token.isupper():
+            replacement = full.upper()
+        elif token[:1].isupper() and token[1:].islower():
+            replacement = full[:1].upper() + full[1:].lower()
+        elif token.islower():
+            replacement = full.lower()
+        else:
+            replacement = full
+
+        if replacement != token:
+            repaired.append((token, replacement))
+        return replacement
+
+    out = _TERMINAL_R_WORD_RE.sub(repl, text)
+    if repaired:
+        unique = []
+        seen = set()
+        for bad, good in repaired:
+            key = (bad, good)
+            if key not in seen:
+                seen.add(key)
+                unique.append(f"{bad}->{good}")
+        _log("terminal-r guard restored", ", ".join(unique))
+    return out
+
 def _finalize_user_visible_answer(text: str, question: str) -> str:
     """Final deterministic UI guard shared by combine and fallback paths."""
     if _schema_only_request(question):
@@ -1469,18 +1550,13 @@ class FlowRun:
                 return {"text": (fn(question) if fn else "").strip(),
                         "pending": False, "needs_answer": False}
 
-            if route == "WEB" and (
-                self.multi or node.get("route_reason") == "TRADE_CONCEPT_DEFINITION"
-            ):
-                # Multi-node WEB questions use web directly because grounding comes
-                # from dependencies. Trade/business concept definitions also use web
-                # directly even in a single-node flow: they require an explanation,
-                # not a shipment-database computation.
+            if route == "WEB" and self.multi:
+                # grounding comes from the TRADE nodes this one depends on
                 fn = self.handlers.get("web")
                 return {"text": (fn(question) if fn else "").strip(),
                         "pending": False, "needs_answer": False}
 
-            # TRADE, and other single-node WEB flows: the engine runs first.
+            # TRADE, and a single-node WEB flow: the engine runs first.
             #
             # The full node is now made available to the trade handler so the
             # new Trade Mini Connector can read node["trade_decision"].
@@ -1557,6 +1633,14 @@ class FlowRun:
         try:
             combined = _chat(prompt, COMBINE_MAX_TOKENS)
             if combined:
+                source_answers = "\n\n".join(
+                    str(self.answers[qid])
+                    for qid in self.queue
+                    if qid in self.answers
+                )
+                combined = _restore_dropped_terminal_r_from_sources(
+                    combined, source_answers
+                )
                 return _finalize_user_visible_answer(combined, original_question)
         except Exception as exc:
             print("connector: combine failed:", type(exc).__name__, exc)
