@@ -1,4 +1,4 @@
-# thinking_layer/src/thinking_master.py
+# trade_decision/thinking/thinking_master.py
 """
 thinking_master: the master of the thinking layer.
 
@@ -16,8 +16,8 @@ Output: final_response dict (not connected to anything yet)
           ▼
     ┌───────────────── loop, max THINKING_MAX_STEPS (5) ─────────────────┐
     │ 3. master LLM: next sub-question, or finish if results are enough │
-    │ 4. think_tagger: web or text2sql                                   │
-    │ 5. run text2sql_thinking / thinking_webtool                        │
+    │ 4. think_tagger: text2sql, comtrade or web                         │
+    │ 5. run text2sql_thinking / comtrade.run / thinking_webtool         │
     │ 6. response goes back to the master for the next decision          │
     └────────────────────────────────────────────────────────────────────┘
           │
@@ -31,7 +31,7 @@ Output: final_response dict (not connected to anything yet)
 Every sub-question counts toward the limit, including rewrites of failed ones.
 The master stops early when the results already answer the query.
 
-    from thinking_layer.src.thinking_master import run
+    from trade_decision.thinking.thinking_master import run
     final = run("How concentrated are coffee buyers in Germany?", engine_id)
     final = run("Among the markets from sq1, which have low buyer concentration?",
                 engine_id, dependency_answers={"sq1": {"text": "...", "ok": True}})
@@ -47,10 +47,10 @@ final_response:
     steps_used, stopped_reason, error, seconds
 
 Test from the project root:
-    python -m thinking_layer.src.thinking_master -q "your question"
-    python -m thinking_layer.src.thinking_master -q "..." --engine-id <id>        # existing session
-    python -m thinking_layer.src.thinking_master -q "..." --hs 0901 --product coffee
-    python -m thinking_layer.src.thinking_master -q "..." --json out.json
+    python -m trade_decision.thinking.thinking_master -q "your question"
+    python -m trade_decision.thinking.thinking_master -q "..." --engine-id <id>        # existing session
+    python -m trade_decision.thinking.thinking_master -q "..." --hs 0901 --product coffee
+    python -m trade_decision.thinking.thinking_master -q "..." --json out.json
 
 .env (optional)
     THINKING_MAX_STEPS            default 5
@@ -67,14 +67,16 @@ import time
 import uuid
 from typing import Any, Dict, List, Optional
 
-from text2sql.session_store import STORE
+from trade_decision.session_store import STORE
 
-from thinking_layer import thinking_webtool
-from thinking_layer.text2sql_thinking import PROMPT_A_SKELETON_BIBLE_THINKING
-from thinking_layer.text2sql_thinking import run as run_text2sql
-from thinking_layer.text2sql_thinking.text2sql_thinking_tool import call_gemini, dbg, extract_json_object
-from thinking_layer.src.think_connector import connect, format_context, format_dependencies, format_step
-from thinking_layer.src.think_tagger import TOOL_WEB, tag
+from trade_decision.thinking import thinking_webtool
+from trade_decision.thinking.text2sql_thinking import PROMPT_A_SKELETON_BIBLE_THINKING
+from trade_decision.thinking.text2sql_thinking import run as run_text2sql
+from trade_decision.thinking.text2sql_thinking.text2sql_thinking_tool import call_gemini, dbg, extract_json_object
+from trade_decision.thinking.think_connector import connect, format_context, format_dependencies, format_step
+from trade_decision.thinking.think_tagger import TOOL_COMTRADE, TOOL_WEB, tag
+from trade_decision.comtrade import COMTRADE_SKELETON_BIBLE
+from trade_decision.comtrade import run as run_comtrade
 
 MAX_STEPS = int(os.getenv("THINKING_MAX_STEPS", "5"))
 MASTER_MAX_TOKENS = int(os.getenv("THINKING_MASTER_MAX_TOKENS", "2000"))
@@ -155,13 +157,20 @@ directly, do not ask for them again)
 {dependencies}
 
 TOOLS (a separate router picks the tool for each sub-question; you only write the question)
-1) Trade shipment database (text2sql). Can answer:
+1) Trade shipment database (text2sql): company-level shipment records (buyers, sellers,
+   ports, product descriptions, HS codes, values, quantities). Can answer:
 <<<SKELETON
 {skeleton}
 SKELETON>>>
-2) Web search. Answers facts not in shipment records: tariffs, duties, regulations,
-   agreements, market size, production, macro figures, commodity/freight prices,
-   exchange rates, company background, news and events. Trade and business only.
+2) UN Comtrade (comtrade): official country-level goods trade statistics (reporter and
+   partner countries, World totals, imports/exports, HS 2/4/6 digits, yearly up to 2025
+   and monthly). No companies, buyers, ports or shipments. Can answer:
+<<<COMTRADE_SKELETON
+{comtrade_skeleton}
+COMTRADE_SKELETON>>>
+3) Web search. Answers facts in neither database: tariffs, duties, regulations,
+   agreements, production, macro figures, commodity/freight prices, exchange rates,
+   company background, news and events. Trade and business only.
 
 RESULTS SO FAR
 {steps}
@@ -178,6 +187,9 @@ HOW TO WRITE A SUB-QUESTION
   total trade value" or "HHI computed on each buyer's share of total trade value".
   Prefer one database question that computes the whole formula over several raw pulls.
 - Ask for one clear piece of information per sub-question.
+- For country-level figures (a country's total imports/exports, world totals, country
+  rankings, country shares of world trade) write the sub-question in country terms:
+  reporter country (or World), flow (imports / exports), partner, HS code and period.
 - Use names and numbers from earlier results (EARLIER RESULTS and RESULTS SO FAR) when the
   next question depends on them, for example list the markets from EARLIER RESULTS by name.
 
@@ -219,6 +231,7 @@ def decide_next(query: str, context: Dict[str, Any], steps: List[Dict[str, Any]]
               .replace("{context}", format_context(context))
               .replace("{dependencies}", format_dependencies(dependency_answers))
               .replace("{skeleton}", PROMPT_A_SKELETON_BIBLE_THINKING)
+              .replace("{comtrade_skeleton}", COMTRADE_SKELETON_BIBLE)
               .replace("{steps}", _format_steps_for_master(steps))
               .replace("{steps_left}", str(MAX_STEPS - len(steps)))
               .replace("{max_steps}", str(MAX_STEPS)))
@@ -285,6 +298,9 @@ def run_step(n: int, decision: Dict[str, Any]) -> Dict[str, Any]:
     try:
         if tagged["tool"] == TOOL_WEB:
             result = _from_web(thinking_webtool.run(sub_q))
+        elif tagged["tool"] == TOOL_COMTRADE:
+            print(f"[THINKING COMTRADE] {sub_q}")
+            result = _from_text2sql(run_comtrade(sub_q))      # same result shape as text2sql_thinking
         else:
             upper_q = (sub_q or "").upper()
             print(f"[THINKING TEXT2SQL] {upper_q}")
@@ -382,7 +398,7 @@ LINE = "─" * 72
 
 def _make_test_engine(hs: Optional[str], product: Optional[str]) -> str:
     """A fresh engine session for testing, optionally with HS / product scope."""
-    from text2sql.text2sql_tool import start_session      # only needed for the CLI
+    from trade_decision.text2sql.text2sql_tool import start_session      # only needed for the CLI
     sid = start_session()["session_id"]
     if hs or product:
         state = STORE.load(sid)
@@ -403,7 +419,7 @@ def show(final: Dict[str, Any]) -> None:
         print(f"Tagged: {s['tag_reason']}")
         if s["sql"]:
             print(f"SQL:\n{s['sql']}")
-        if s["tool"] == "text2sql":
+        if s["tool"] in ("text2sql", "comtrade"):
             print(f"Rows: {s['row_count']}")
         if s["response"]:
             print(f"Response:\n{s['response']}")

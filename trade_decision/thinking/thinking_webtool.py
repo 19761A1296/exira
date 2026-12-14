@@ -1,4 +1,4 @@
-# thinking_layer/thinking_webtool.py
+# trade_decision/thinking/thinking_webtool.py
 """
 Web tool for the thinking layer.
 
@@ -16,7 +16,7 @@ asks for specific, sourced, dated facts and an honest "Not found".
 Standalone: imports nothing from summarizer/ or text2sql/. No user profile,
 no sessions, no caps; the thinking layer handles those.
 
-    from thinking_layer.thinking_webtool import run
+    from trade_decision.thinking.thinking_webtool import run
     out = run("Current EU import tariff on green coffee beans (HS 0901 11)")
 
 Result dict (never raises):
@@ -31,9 +31,9 @@ Result dict (never raises):
     seconds    time taken
 
 Test from the project root:
-    python -m thinking_layer.thinking_webtool                     # interactive
-    python -m thinking_layer.thinking_webtool -q "your question"  # one question
-    python -m thinking_layer.thinking_webtool -q "..." --json out.json
+    python -m trade_decision.thinking.thinking_webtool                     # interactive
+    python -m trade_decision.thinking.thinking_webtool -q "your question"  # one question
+    python -m trade_decision.thinking.thinking_webtool -q "..." --json out.json
 
 .env
     OPENROUTER_API_KEY                          required (same key as the rest of Exira)
@@ -56,7 +56,7 @@ from typing import Any, Dict, List
 import requests
 from dotenv import load_dotenv
 
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
+PROJECT_ROOT = Path(__file__).resolve().parents[2]   # trade_decision/thinking -> project root
 load_dotenv(PROJECT_ROOT / ".env")
 
 URL = "https://openrouter.ai/api/v1/chat/completions"

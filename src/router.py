@@ -17,7 +17,9 @@ from summarizer.hs_scope_recall import answer_hs_scope_recall
 from summarizer.captured_response_memory import compact_captured_responses
 from trade_decision.trade_decision_orchestrator import attach_trade_decisions
 from trade_decision.trade_mini_connector import execute_trade_parent
-from thinking_layer.src.thinking_master import run as thinking_run
+from trade_decision.thinking.thinking_master import run as thinking_run
+from trade_decision import comtrade as COMTRADE
+import hs_layer as HS
 from database import info_database as db
 from currency.currency_resolver import (
     resolve_currency_context,
@@ -528,6 +530,7 @@ def begin_session(old_session_memory: str = "", user_product_info: str = "",
         raw_resp = ENGINE.send(
             sid,
             execution_question,
+            hs_scope=HS.for_route(task.get("hs_scope"), "TEXT2SQL") or {"products": [], "hs_only": []},
         )
         resp = convert_engine_response_for_user(raw_resp, currency_ctx)
 
@@ -713,6 +716,70 @@ def begin_session(old_session_memory: str = "", user_product_info: str = "",
         }
 
 
+    def _comtrade_task_handler(task: dict) -> dict:
+        """
+        COMTRADE executor (CLI): one atomic Trade task on UN Comtrade country data.
+
+        Same behaviour as the CLI Text2SQL handler: a clarification is asked once
+        here, then Proceed? (y/n) before the query runs.
+        """
+        question = _trade_task_query(task)
+        if not question:
+            return {"status": "FINAL", "text": "", "ok": False, "pending": False,
+                    "needs_answer": False, "error": "COMTRADE task has an empty query.",
+                    "generated_questions": []}
+
+        resp = COMTRADE.send(sid, question, hs_contract=HS.comtrade_contract(task.get("hs_scope")))
+        if resp.get("error"):
+            return {"status": "FINAL", "text": "", "ok": False, "pending": False,
+                    "needs_answer": False, "error": str(resp["error"]),
+                    "generated_questions": []}
+        state["options"] = render(resp) or state["options"]
+
+        if COMTRADE.clarification_pending(sid):
+            asked = collect_text(resp)
+            opts = options_from(asked) or state["options"][:3]
+            if opts:
+                print(f"\n{asked}\n")
+                for i, option in enumerate(opts, 1):
+                    print(f"  {i}. {option}")
+                print("  or type your own answer")
+                try:
+                    reply = input("Answer> ").strip()
+                except (EOFError, KeyboardInterrupt):
+                    reply = ""
+                if reply.isdigit() and 1 <= int(reply) <= len(opts):
+                    chosen = opts[int(reply) - 1]
+                elif reply:
+                    verdict = answers_question(asked, reply)
+                    chosen = reply if verdict["ok"] else opts[0]
+                    if not verdict["ok"]:
+                        print(rejection_message(verdict["reason"], chosen))
+                else:
+                    chosen = opts[0]
+                print(f"-> {chosen}")
+                resp = COMTRADE.send(sid, chosen)
+                state["options"] = render(resp) or state["options"]
+
+        said = collect_text(resp)
+        last = resp
+        if resp.get("state") == "AWAITING_CONFIRMATION":
+            decision = "proceed" if input("Proceed? (y/n): ").strip().lower() in YES else "cancel"
+            last = COMTRADE.confirm(sid, decision)
+            state["options"] = render(last) or state["options"]
+            said = collect_text(last) or said
+
+        return {
+            "status": "FINAL",
+            "text": said,
+            "ok": trade_succeeded(last),
+            "pending": False,
+            "needs_answer": False,
+            "data": last,
+            "generated_questions": [],
+        }
+
+
     def _thinking_task_handler(
         task: dict,
     ) -> dict:
@@ -720,7 +787,7 @@ def begin_session(old_session_memory: str = "", user_product_info: str = "",
         THINKING executor: runs the Thinking Layer for one trade task.
 
             Decision Layer -> Mini Connector -> Trade Router -> HERE
-                -> thinking_layer.src.thinking_master.run(query, engine_id, dependency_answers)
+                -> trade_decision.thinking.thinking_master.run(query, engine_id, dependency_answers)
 
         The thinking master runs its own sub-question loop (max 5) and returns
         a final answer, so this always returns status FINAL.
@@ -739,12 +806,11 @@ def begin_session(old_session_memory: str = "", user_product_info: str = "",
             or {}
         )
 
-        # HS layer once before the thinking loop (never the picker).
-        hs_trace = ENGINE.prepare_hs_for_thinking(sid, execution_query)
-        if hs_trace:
-            print("[HS LAYER · THINKING]", json.dumps(
-                [(p["product"], p["status"], p["final_codes"]) for p in hs_trace.get("products") or []]
-            ))
+        # HS codes come from the HS layer above the routes, as a note for the master.
+        hs_note = HS.thinking_note(task.get("hs_scope"))
+        if hs_note:
+            execution_query = f"{execution_query}\n\n{hs_note}"
+            print("[HS LAYER · THINKING]", hs_note)
 
         final_raw = thinking_run(
             execution_query,
@@ -909,6 +975,8 @@ def begin_session(old_session_memory: str = "", user_product_info: str = "",
                 _text2sql_task_handler,
             thinking_handler=
                 _thinking_task_handler,
+            comtrade_handler=
+                _comtrade_task_handler,
         )
 
         state[
@@ -1011,7 +1079,20 @@ def begin_session(old_session_memory: str = "", user_product_info: str = "",
             print(json.dumps(currency_trace(currency_ctx), indent=2, ensure_ascii=False, default=str))
             print("================================\n")
 
-        # NEW: TRADE -> TEXT2SQL / THINKING / SPLIT decision.
+        # HS layer: once per TRADE node, above the three trade routes.
+        resolved = HS.resolve_flow(flow, sid)
+        while resolved["picker"]:
+            pick = resolved["picker"]
+            print(f"\n{pick['question']}\n")
+            try:
+                reply = input("Pick (number, domain or HS codes)> ").strip()
+            except (EOFError, KeyboardInterrupt):
+                reply = "1"
+            HS.apply_picker_answer(resolved["flow"], sid, pick, reply or "1")
+            resolved = HS.resolve_flow(resolved["flow"], sid)
+        flow = resolved["flow"]
+
+        # NEW: TRADE -> TEXT2SQL / COMTRADE / THINKING / SPLIT decision.
         # This stage only annotates TRADE parent nodes.
         flow = attach_trade_decisions(flow)
 

@@ -2,20 +2,20 @@
 """
 Try text2sql_thinking from the terminal.
 
-    python -m thinking_layer.text2sql_thinking.cli                      # interactive, type questions
-    python -m thinking_layer.text2sql_thinking.cli -q "your question"   # one question, then exit
-    python -m thinking_layer.text2sql_thinking.cli -q "..." --rows 20   # show more rows
-    python -m thinking_layer.text2sql_thinking.cli -q "..." --plan      # also print the SQL plan
-    python -m thinking_layer.text2sql_thinking.cli -q "..." --json out.json   # save the full result
+    python -m trade_decision.thinking.text2sql_thinking.cli                      # interactive, type questions
+    python -m trade_decision.thinking.text2sql_thinking.cli -q "your question"   # one question, then exit
+    python -m trade_decision.thinking.text2sql_thinking.cli -q "..." --rows 20   # show more rows
+    python -m trade_decision.thinking.text2sql_thinking.cli -q "..." --plan      # also print the SQL plan
+    python -m trade_decision.thinking.text2sql_thinking.cli -q "..." --json out.json   # save the full result
 
-Run from the project root (exira_prod) so the thinking_layer.* imports resolve and the .env there is picked up.
+Run from the project root (exira_prod) so the trade_decision.thinking.* imports resolve and the .env there is picked up.
 Set DEBUG_TRADE_THINKING=0 to hide the step-by-step debug prints.
 """
 
 import argparse
 import json
 
-from thinking_layer.text2sql_thinking.text2sql_thinking_tool import run
+from trade_decision.thinking.text2sql_thinking.text2sql_thinking_tool import run
 
 LINE = "─" * 72
 

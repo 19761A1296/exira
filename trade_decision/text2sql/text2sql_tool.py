@@ -28,12 +28,12 @@ import requests
 import pymysql
 from dotenv import load_dotenv
 from dataclasses import dataclass
-from text2sql.text2sql_prompts.text2sql_prompts_all import PROMPT_A_TEMPLATE, PROMPT_B_TEMPLATE, PROMPT_C_TEMPLATE, TRADE_AGENT_PROMPT_TEMPLATE, FOLLOWUP_AGENT_PROMPT_TEMPLATE, NORMALIZE_PROMPT_TEMPLATE, PROMPT_A_SKELETON_BIBLE
+from trade_decision.text2sql.text2sql_prompts.text2sql_prompts_all import PROMPT_A_TEMPLATE, PROMPT_B_TEMPLATE, PROMPT_C_TEMPLATE, TRADE_AGENT_PROMPT_TEMPLATE, FOLLOWUP_AGENT_PROMPT_TEMPLATE, NORMALIZE_PROMPT_TEMPLATE, PROMPT_A_SKELETON_BIBLE
 # =========================================================
 # PATHS / ENV
 # =========================================================
 BASE_DIR = Path(__file__).resolve().parent
-PROJECT_ROOT = BASE_DIR.parent
+PROJECT_ROOT = BASE_DIR.parents[1]          # trade_decision/text2sql -> project root
 ENV_PATH = PROJECT_ROOT / ".env"
 load_dotenv(ENV_PATH)
 
@@ -230,11 +230,11 @@ def apply_sql_dialect(prompt: str) -> str:
 
 # Engine session state lives in a shared store (Redis in production),
 # not in this process. See text2sql/session_store.py.
-from text2sql.session_store import STORE as SESSION_STORE, SessionBusy
-from text2sql import hs_resolver
-from text2sql.velodb_sql_optimizer import optimize_velodb_sql
-from text2sql.null_coverage import run_null_coverage
-from text2sql.country_coverage import run_country_coverage
+from trade_decision.session_store import STORE as SESSION_STORE, SessionBusy
+from hs_layer import hs_resolver
+from trade_decision.text2sql.velodb_sql_optimizer import optimize_velodb_sql
+from trade_decision.text2sql.null_coverage import run_null_coverage
+from trade_decision.text2sql.country_coverage import run_country_coverage
 
 # =========================================================
 # REQUEST MODELS
@@ -244,6 +244,10 @@ class ChatRequest:
     session_id: str
     message: str
     source: Optional[str] = None
+    # HS scope resolved by the HS layer above the routes (hs_layer/). When given (even
+    # empty), text2sql does NOT run its own HS ladder or picker; it only turns the scope
+    # into its SQL filter contract. Shape: {"products": [{"term", "codes"}], "hs_only": [...]}
+    hs_scope: Optional[Dict[str, Any]] = None
 
 @dataclass
 class ConfirmRequest:
@@ -2365,7 +2369,17 @@ def _chat_impl(req: ChatRequest, session: Dict[str, Any]):
     # HS cache is per company: drop it when the company profile changed.
     hs_resolver.sync_cache_company(session)
 
-    pending_domain = session["active_focus"].get("pending_domain_disambiguation")
+    # HS scope from the HS layer above (external mode). A clarification answer arrives
+    # without a scope: it keeps the scope of the question it answers.
+    focus = session["active_focus"]
+    if req.hs_scope is not None:
+        focus["external_hs_scope"] = req.hs_scope
+    elif session["state"] != STATE_AWAITING_CLARIFICATION:
+        focus["external_hs_scope"] = None
+    external_scope = focus.get("external_hs_scope")
+    external_mode = external_scope is not None
+
+    pending_domain = None if external_mode else focus.get("pending_domain_disambiguation")
     if pending_domain:
         response = handle_pending_domain_selection(req, session, pending_domain, raw_message)
         if response is not None:
@@ -2543,7 +2557,7 @@ def _chat_impl(req: ChatRequest, session: Dict[str, Any]):
     profile_scope_overrides: Dict[str, List[str]] = {}
     hs_parse: Optional[Dict[str, Any]] = None
     session["active_focus"]["pending_hs_only_codes"] = []
-    if action == "CONFIRM_QUERY":
+    if action == "CONFIRM_QUERY" and not external_mode:
         hs_parse = hs_resolver.parse_explicit_hs(raw_message, product_terms, normalize_product_key)
         explicit_scope_overrides = {**hs_parse["links"], **hs_parse["shared"]}
         session["active_focus"]["pending_hs_only_codes"] = list(hs_parse["hs_only"])
@@ -2560,7 +2574,16 @@ def _chat_impl(req: ChatRequest, session: Dict[str, Any]):
         followups = safe_fallback_followups(session)
     store_followups(session, followups)
 
-    if product_terms:
+    if external_mode:
+        # HS is resolved by the HS layer above: use its products, never the picker here.
+        product_terms = [p["term"] for p in (external_scope.get("products") or []) if p.get("term")]
+        explicit_scope_overrides = {
+            normalize_product_key(p["term"]): list(p.get("codes") or [])
+            for p in (external_scope.get("products") or []) if p.get("term") and p.get("codes")
+        }
+        session["active_focus"]["pending_hs_only_codes"] = list(external_scope.get("hs_only") or [])
+        scope_resolver_result = {"hs_layer": "external", "hs_scope": external_scope}
+    elif product_terms:
         hs_resolution_query = (
             final_query_text
             if action == "CONFIRM_QUERY" and final_query_text
@@ -2637,6 +2660,22 @@ def _chat_impl(req: ChatRequest, session: Dict[str, Any]):
             explicit_hs_overrides=explicit_scope_overrides,
             profile_hs_overrides=profile_scope_overrides,
         )
+        if external_mode:
+            # The contract is already complete; confirm must not rebuild or re-save it.
+            session["active_focus"]["pending_query_text"] = scoped_query
+            session["active_focus"]["pending_product_term"] = None
+            session["active_focus"]["pending_product_terms"] = []
+            session["active_focus"]["pending_explicit_hs_codes"] = []
+            session["active_focus"]["pending_explicit_product_hs_map"] = {}
+            session["active_focus"]["pending_profile_product_hs_map"] = {}
+            session["active_focus"]["pending_scope_resolver_trace"] = scope_resolver_result
+            session["active_focus"]["pending_hs_code"] = None
+            session["active_focus"]["pending_clarification"] = None
+            session["active_focus"]["pending_clarification_query"] = None
+            session["state"] = STATE_AWAITING_CONFIRMATION
+            messages.append(msg_confirm(final_query_text))
+            messages.append(msg_followup(followups, title="Next best questions:"))
+            return {"session_id": req.session_id, "state": session["state"], "messages": messages}
         session["active_focus"]["pending_clarification"] = None
         session["active_focus"]["pending_clarification_query"] = None
         session["active_focus"]["pending_query_text"] = scoped_query

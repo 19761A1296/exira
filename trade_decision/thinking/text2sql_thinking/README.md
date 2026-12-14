@@ -81,7 +81,7 @@ This Thinking Text2SQL is migrated independently from the normal Text2SQL path. 
 ## Usage
 
 ```python
-from thinking_layer.text2sql_thinking import run
+from trade_decision.thinking.text2sql_thinking import run
 
 out = run("Share of the top 5 buyers in total trade value for HS 0901 "
           "imports into Germany in the last 12 months")
@@ -91,9 +91,9 @@ print(out["stage"], out["narrative"])
 Test from the project root:
 
 ```
-python -m thinking_layer.text2sql_thinking.cli                          # interactive
-python -m thinking_layer.text2sql_thinking.cli -q "your question" --plan
-python -m thinking_layer.text2sql_thinking.cli -q "..." --rows 20 --json out.json
+python -m trade_decision.thinking.text2sql_thinking.cli                          # interactive
+python -m trade_decision.thinking.text2sql_thinking.cli -q "your question" --plan
+python -m trade_decision.thinking.text2sql_thinking.cli -q "..." --rows 20 --json out.json
 ```
 
 Set `DEBUG_TRADE_THINKING=0` to hide step-by-step debug prints.

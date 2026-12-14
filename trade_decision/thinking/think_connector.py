@@ -1,4 +1,4 @@
-# thinking_layer/src/think_connector.py
+# trade_decision/thinking/think_connector.py
 """
 think_connector: builds the final response of a thinking run.
 
@@ -14,7 +14,7 @@ Charts are only picked, never invented: each one is the visualization spec that
 text2sql_thinking's Prompt C already produced for a step, together with that
 step's rows and columns, so the UI can draw it the normal way.
 
-    from thinking_layer.src.think_connector import connect
+    from trade_decision.thinking.think_connector import connect
     final = connect(query, context, steps)
 
 Also holds format_context(), format_dependencies() and format_step(), which thinking_master uses to
@@ -25,7 +25,7 @@ import json
 import os
 from typing import Any, Dict, List
 
-from thinking_layer.text2sql_thinking.text2sql_thinking_tool import call_gemini, dbg, extract_json_object
+from trade_decision.thinking.text2sql_thinking.text2sql_thinking_tool import call_gemini, dbg, extract_json_object
 
 CONNECTOR_MAX_TOKENS = int(os.getenv("THINK_CONNECTOR_MAX_TOKENS", "3000"))
 CONNECTOR_ROWS_PER_STEP = int(os.getenv("THINK_CONNECTOR_ROWS_PER_STEP", "20"))
@@ -33,6 +33,7 @@ MAX_CHARTS = 2
 CELL_CHARS = 200
 
 STATUS_OK = "ok"
+DATABASE_TOOLS = {"text2sql", "comtrade"}          # steps that carry rows / charts
 
 
 # =========================================================
@@ -79,7 +80,7 @@ def format_step(step: Dict[str, Any], rows_limit: int) -> str:
         lines.append(f"Response: {step['response']}")
     if step.get("error"):
         lines.append(f"Error: {step['error']}")
-    if step["tool"] == "text2sql" and step["status"] == STATUS_OK:
+    if step["tool"] in DATABASE_TOOLS and step["status"] == STATUS_OK:
         rows = step.get("rows") or []
         shown = min(len(rows), rows_limit)
         lines.append(f"Rows: {len(rows)} total, top {shown} shown; columns: {', '.join(step.get('cols') or [])}")
@@ -118,8 +119,9 @@ def format_dependencies(dependency_answers: Dict[str, Any]) -> str:
 # PROMPT
 # =========================================================
 THINK_CONNECTOR_PROMPT = """You write the final answer of a trade analysis for an Exira user.
-The analysis was done in steps. Each step result below came either from Exira's trade
-shipment database (Tool: text2sql) or from a web search (Tool: web).
+The analysis was done in steps. Each step result below came from Exira's trade shipment
+database (Tool: text2sql), from UN Comtrade official country-level trade statistics
+(Tool: comtrade) or from a web search (Tool: web).
 
 USER QUERY
 {query}
@@ -140,7 +142,7 @@ HOW TO WRITE THE ANSWER
 - Answer the user query directly in the first sentence or two.
 - Use only facts, numbers and names that appear in the step results or EARLIER RESULTS.
   Never invent or estimate numbers. Keep units, currency and periods exactly as given.
-- Facts from the database: present them as "as per our trade records".
+- Facts from text2sql or comtrade: present them as "as per our trade records".
   Facts from the web: say they are from public sources.
 - Combine the steps into one coherent answer; show how the numbers relate when that
   answers the question (for example share, comparison, concentration).
@@ -165,7 +167,7 @@ def _chart_candidates(steps: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     cands = []
     for s in steps:
         viz = s.get("visualization") or {}
-        if s["tool"] == "text2sql" and s["status"] == STATUS_OK and viz.get("type") not in (None, "none"):
+        if s["tool"] in DATABASE_TOOLS and s["status"] == STATUS_OK and viz.get("type") not in (None, "none"):
             cands.append(s)
     return cands
 

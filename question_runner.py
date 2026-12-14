@@ -27,7 +27,7 @@ from typing import Any, Callable, Iterable
 
 import streamlit as st
 
-from text2sql.session_store import STORE
+from trade_decision.session_store import STORE
 
 
 # ─────────────────────────── user-facing steps ───────────────────────────

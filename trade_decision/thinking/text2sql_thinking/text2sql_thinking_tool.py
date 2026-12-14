@@ -36,7 +36,7 @@ capability map. run() does not use it: in text2sql it is only read by the Trade
 Agent and Follow-up Agent. It is here for the thinking layer, to know what this
 text2sql can answer.
 
-    from thinking_layer.text2sql_thinking import run
+    from trade_decision.thinking.text2sql_thinking import run
     out = run("Share of the top 5 buyers in total trade value for HS 0901 "
               "imports into Germany in the last 12 months")
 
@@ -80,8 +80,8 @@ import pymysql
 import requests
 from dotenv import load_dotenv
 
-from thinking_layer.text2sql_thinking.velodb_sql_optimizer import optimize_velodb_sql
-from thinking_layer.text2sql_thinking.text2sql_thinking_prompts.text2sql_thinking_prompts_all import (
+from trade_decision.thinking.text2sql_thinking.velodb_sql_optimizer import optimize_velodb_sql
+from trade_decision.thinking.text2sql_thinking.text2sql_thinking_prompts.text2sql_thinking_prompts_all import (
     NORMALIZE_PROMPT_THINKING_TEMPLATE,
     PROMPT_A_SKELETON_BIBLE_THINKING,
     PROMPT_A_THINKING_TEMPLATE,
@@ -93,7 +93,7 @@ from thinking_layer.text2sql_thinking.text2sql_thinking_prompts.text2sql_thinkin
 # PATHS / ENV
 # =========================================================
 BASE_DIR = Path(__file__).resolve().parent
-PROJECT_ROOT = BASE_DIR.parents[1]          # thinking_layer/text2sql_thinking -> project root
+PROJECT_ROOT = BASE_DIR.parents[2]          # trade_decision/thinking/text2sql_thinking -> project root
 load_dotenv(PROJECT_ROOT / ".env")
 
 

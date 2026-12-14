@@ -1,7 +1,7 @@
 # engine_adapter.py
-from text2sql import text2sql_tool as engine
-from text2sql.session_store import STORE, SessionBusy
-from text2sql import hs_resolver
+from trade_decision.text2sql import text2sql_tool as engine
+from trade_decision.session_store import STORE, SessionBusy
+from hs_layer import hs_resolver
 
 
 HS2_DOMAIN_MAP = engine.HS2_DOMAIN_MAP
@@ -78,12 +78,15 @@ class Engine:
     def start(self) -> str:
         return engine.start_session()["session_id"]
 
-    def send(self, sid: str, message: str, source: str | None = None) -> dict:
+    def send(self, sid: str, message: str, source: str | None = None,
+             hs_scope: dict | None = None) -> dict:
+        """hs_scope: scope from the HS layer above the routes. When given (even empty),
+        text2sql skips its own HS ladder and picker."""
         # TESTING: send the query to text2sql in UPPER case
         message = (message or "").upper()
         print(f"[ENGINE SEND] {message}")
         return self._unwrap(engine.chat(
-            engine.ChatRequest(session_id=sid, message=message, source=source)
+            engine.ChatRequest(session_id=sid, message=message, source=source, hs_scope=hs_scope)
         ))
 
     def confirm(self, sid: str, decision: str) -> dict:

@@ -61,7 +61,9 @@ from summarizer.hs_scope_recall import answer_hs_scope_recall
 from summarizer.captured_response_memory import compact_captured_responses, stamp_execution_context
 from trade_decision.trade_decision_orchestrator import attach_trade_decisions
 from trade_decision.trade_mini_connector import execute_trade_parent
-from thinking_layer.src.thinking_master import run as thinking_run
+from trade_decision.thinking.thinking_master import run as thinking_run
+from trade_decision import comtrade as COMTRADE
+import hs_layer as HS
 from currency.currency_resolver import (
     resolve_currency_context,
     resolve_request_currency_context,
@@ -2606,6 +2608,13 @@ def _trade_task_query(task: dict) -> str:
     ).strip()
 
 
+def _task_hs_scope(task: dict, route: str) -> dict:
+    """HS scope from the HS layer for this task, as the route should see it.
+    Always a dict for TEXT2SQL (empty = no scope), so text2sql never runs its own
+    HS ladder or picker."""
+    return HS.for_route(task.get("hs_scope"), route) or {"products": [], "hs_only": []}
+
+
 def _text2sql_task_handler(task: dict) -> dict:
     """
     Execute ONE atomic Trade task through the existing Text2SQL engine.
@@ -2625,7 +2634,7 @@ def _text2sql_task_handler(task: dict) -> dict:
             "error": "TEXT2SQL task has an empty query.",
         }
 
-    raw_resp = ENGINE.send(S.sid, execution_question)
+    raw_resp = ENGINE.send(S.sid, execution_question, hs_scope=_task_hs_scope(task, "TEXT2SQL"))
 
     print(
         "RAW TEXT2SQL ENGINE RESP:",
@@ -2753,12 +2762,126 @@ def _text2sql_task_handler(task: dict) -> dict:
     }
 
 
+def _comtrade_task_handler(task: dict) -> dict:
+    """
+    COMTRADE executor: ONE atomic Trade task on UN Comtrade country-level data.
+
+        Decision Layer -> Mini Connector -> Trade Router -> HERE
+            -> trade_decision.comtrade.send(S.sid, query)
+
+    Stateful in the same engine session (its own session["comtrade"] section).
+    Same behaviour as the Text2SQL handler: no HS picker, clarification pauses the
+    flow (sub-queries auto-answer), confirmation is auto-proceeded.
+    """
+    question = _trade_task_query(task)
+
+    if not question:
+        return {
+            "text": "",
+            "ok": False,
+            "pending": False,
+            "needs_answer": False,
+            "error": "COMTRADE task has an empty query.",
+        }
+
+    resp = COMTRADE.send(S.sid, question, hs_contract=HS.comtrade_contract(task.get("hs_scope")))
+
+    print(
+        "RAW COMTRADE RESP:",
+        json.dumps(resp, default=str)[:],
+    )
+
+    if resp.get("error"):
+        return {
+            "text": "",
+            "ok": False,
+            "pending": False,
+            "needs_answer": False,
+            "error": str(resp["error"]),
+        }
+
+    parsed = consume(resp)
+
+    if parsed["options"]:
+        S.options = parsed["options"]
+
+    if task.get("subquery_id") and COMTRADE.clarification_pending(S.sid):
+        asked = "\n".join(t for t in parsed["texts"] if t).strip()
+        opts = options_from(asked) or (parsed["options"] or [])[:3]
+        pick = opts[0] if opts else question
+        print(f"[COMTRADE] {task.get('task_id')} clarification auto-answered: {pick}")
+        parsed = consume(COMTRADE.send(S.sid, pick))
+
+    if COMTRADE.clarification_pending(S.sid):
+        asked = "\n".join(t for t in parsed["texts"] if t).strip()
+
+        for t in parsed["texts"]:
+            push_turn("assistant", t)
+
+        opts = options_from(asked) or (parsed["options"] or S.options)[:3]
+
+        if not opts:
+            return {
+                "text": asked,
+                "ok": False,
+                "pending": False,
+                "needs_answer": False,
+            }
+
+        S.pending_clarify = {
+            "qid": "",
+            "question": asked,
+            "options": opts,
+            "route": "COMTRADE",       # the answer goes back to comtrade, not text2sql
+        }
+
+        return {
+            "text": "",
+            "ok": False,
+            "pending": False,
+            "needs_answer": True,
+        }
+
+    trace = parsed["trace"]
+
+    if parsed["confirm"]:
+        parsed = consume(COMTRADE.confirm(S.sid, "proceed"))
+
+        if parsed["options"]:
+            S.options = parsed["options"]
+
+        trace = parsed["trace"] or trace
+
+    if trace:
+        S.last_trade_trace = trace
+
+        S.flow_traces.append(
+            {
+                "question": question,
+                "task_id": str(task.get("task_id") or task.get("id") or ""),
+                "trace": trace,
+            }
+        )
+
+    answer_text = "\n".join(t for t in parsed["texts"] if t).strip()
+
+    return {
+        "status": "FINAL",
+        "text": answer_text,
+        "ok": trace_ok(trace),
+        "pending": False,
+        "needs_answer": False,
+        "data": trace,
+        "generated_questions": [],
+    }
+
+
 def _thinking_task_handler(task: dict) -> dict:
     """
     THINKING executor: runs the Thinking Layer for one trade task.
 
         Decision Layer -> Mini Connector -> Trade Router -> HERE
-            -> thinking_layer.src.thinking_master.run(query, S.sid, dependency_answers)
+            -> trade_decision.thinking.thinking_master.run(query, S.sid, dependency_answers)
 
     The thinking master runs its own sub-question loop (max 5) and returns a
     final answer, so this always returns status FINAL. The full result (charts,
@@ -2772,11 +2895,12 @@ def _thinking_task_handler(task: dict) -> dict:
         or {}
     )
 
-    # HS layer once before the thinking loop (never the picker); the thinking
-    # layer's session copy then reads the resolved codes from the cache.
-    hs_trace = ENGINE.prepare_hs_for_thinking(S.sid, execution_query)
-    if hs_trace:
-        S.thinking_hs.append({"question": query, **hs_trace})
+    # HS codes were resolved by the HS layer above the routes: pass them as a note
+    # the thinking master can copy into its sub-questions.
+    hs_note = HS.thinking_note(task.get("hs_scope"))
+    if hs_note:
+        execution_query = f"{execution_query}\n\n{hs_note}"
+        S.thinking_hs.append({"question": query, "hs_scope": HS.for_route(task.get("hs_scope"), "THINKING")})
 
     final_raw = thinking_run(
         execution_query,
@@ -2936,6 +3060,8 @@ def ui_trade(
             _text2sql_task_handler,
         thinking_handler=
             _thinking_task_handler,
+        comtrade_handler=
+            _comtrade_task_handler,
     )
 
     S.last_trade_execution = result
@@ -3085,6 +3211,11 @@ def resume_clarification(reply: str):
     S.pending_clarify = None
     push_turn("user", chosen)
 
+    # The question came from comtrade: its answer goes back to comtrade.
+    if pending.get("route") == "COMTRADE":
+        _resume_comtrade_clarification(chosen)
+        return
+
     try:
         qr.step("trade")
         raw_resp = ENGINE.send(S.sid, currency_execution_text(chosen))
@@ -3127,6 +3258,39 @@ def resume_clarification(reply: str):
         S.flow_run = None
         push_turn("assistant", f"Error: {exc}")
 
+def _resume_comtrade_clarification(chosen: str):
+    """resume_clarification for a question asked by the COMTRADE route."""
+    try:
+        parsed = consume(COMTRADE.send(S.sid, chosen))
+        if parsed["options"]:
+            S.options = parsed["options"]
+
+        # we pause once per node only, so a second question is taken as the answer
+        if COMTRADE.clarification_pending(S.sid):
+            asked_again = "\n".join(t for t in parsed["texts"] if t).strip()
+            for t in parsed["texts"]:
+                push_turn("assistant", t)
+            if S.flow_run:
+                finish_flow(S.flow_run.supply_answer(asked_again))
+            return
+
+        if parsed["confirm"]:
+            parsed = consume(COMTRADE.confirm(S.sid, "proceed"))
+            if parsed["options"]:
+                S.options = parsed["options"]
+
+        if parsed["trace"]:
+            S.last_trade_trace = parsed["trace"]
+            S.flow_traces.append({"question": chosen, "trace": parsed["trace"]})
+
+        text = "\n".join(t for t in parsed["texts"] if t).strip()
+        if S.flow_run:
+            finish_flow(S.flow_run.supply_answer(text))
+    except Exception as exc:
+        S.flow_run = None
+        push_turn("assistant", f"Error: {exc}")
+
+
 def start_flow(text: str, sent: str, memory: dict):
     """Build, classify, apply trade decisions, and start a flow."""
     qr.step("plan")
@@ -3164,6 +3328,47 @@ def start_flow(text: str, sent: str, memory: dict):
         print(json.dumps(currency_trace(currency_ctx), indent=2, ensure_ascii=False, default=str))
         print("================================\n")
 
+    # HS layer: once per TRADE node, above the three trade routes.
+    resolved = HS.resolve_flow(flow, S.sid)
+    if resolved["picker"]:
+        _ask_hs_pick(resolved, text, sent, memory)
+        return
+
+    _run_flow(resolved["flow"], text, sent, memory)
+
+
+def _ask_hs_pick(resolved: dict, text: str, sent: str, memory: dict):
+    """The HS layer needs the user to pick an HS domain before the flow can start."""
+    pick = resolved["picker"]
+    S.pending_hs_pick = {"flow": resolved["flow"], "pick": pick,
+                         "text": text, "sent": sent, "memory": memory}
+    S.options = list(pick["labels"])
+    S.selecting = True
+    push_turn("assistant", pick["question"])
+
+
+def resume_hs_pick(reply: str):
+    """User answered the HS layer's domain picker: record it, finish the HS layer,
+    then start the flow that was waiting."""
+    pending = S.get("pending_hs_pick")
+    S.pending_hs_pick = None
+    S.selecting = False
+    if not pending:
+        return
+    try:
+        HS.apply_picker_answer(pending["flow"], S.sid, pending["pick"], reply)
+        resolved = HS.resolve_flow(pending["flow"], S.sid)
+        if resolved["picker"]:
+            _ask_hs_pick(resolved, pending["text"], pending["sent"], pending["memory"])
+            return
+        _run_flow(resolved["flow"], pending["text"], pending["sent"], pending["memory"])
+    except Exception as exc:
+        S.flow_run = None
+        push_turn("assistant", f"Error: {exc}")
+
+
+def _run_flow(flow: dict, text: str, sent: str, memory: dict):
+    """Trade decisions, then walk the flow (after the HS layer)."""
     # New Trade Decision Layer.
     # PERSONAL / WEB nodes remain unchanged.
     # TRADE nodes receive trade_decision and, for DIRECT decisions,
@@ -3237,6 +3442,7 @@ def ensure_engine_session() -> bool:
     S.selecting = False
     S.pending_clarify = None
     S.pending_confirm = None
+    S.pending_hs_pick = None
     S.flow_run = None
 
     print(f"[ENGINE RECOVER] session_id={S.get('session_id')} old={old} new={S.sid}")
@@ -3255,6 +3461,11 @@ def handle_message(text: str, from_list: bool = False):
 
     ensure_engine_session()
     ENGINE.inject_memory(S.sid, build_memory())
+
+    # ---- the HS layer's domain pick, before the flow starts ----
+    if S.get("pending_hs_pick"):
+        resume_hs_pick(text)
+        return
 
     # ---- an HS domain pick, possibly in the middle of a flow ----
     if S.pending_clarify:

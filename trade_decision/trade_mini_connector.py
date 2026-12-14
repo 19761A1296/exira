@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Any, Callable, Dict, List
+from typing import Any, Callable, Dict, List, Optional
 
 from trade_decision.trade_router import route_trade_task
 
@@ -10,6 +10,18 @@ from trade_decision.trade_router import route_trade_task
 # ============================================================
 
 MAX_THINKING_GENERATED_QUESTIONS = 5
+
+# Database executors run once per task; only THINKING may loop.
+ONE_SHOT_EXECUTORS = {
+    "TEXT2SQL",
+    "COMTRADE",
+}
+
+VALID_TRADE_EXECUTORS = {
+    "TEXT2SQL",
+    "COMTRADE",
+    "THINKING",
+}
 
 VALID_RESULT_STATUSES = {
     "FINAL",
@@ -72,7 +84,7 @@ def normalize_executor_result(
     task_id: str,
 ) -> Dict[str, Any]:
     """
-    Convert TEXT2SQL / THINKING output into one common
+    Convert TEXT2SQL / COMTRADE / THINKING output into one common
     Mini Connector result format.
 
     Supported input forms:
@@ -385,15 +397,12 @@ def normalize_generated_question(
         or ""
     ).upper().strip()
 
-    if executor not in {
-        "TEXT2SQL",
-        "THINKING",
-    }:
+    if executor not in VALID_TRADE_EXECUTORS:
 
         raise ValueError(
             "Thinking-generated question must "
             "explicitly specify trade_executor as "
-            "TEXT2SQL or THINKING."
+            "TEXT2SQL, COMTRADE or THINKING."
         )
 
     task_id = str(
@@ -473,13 +482,14 @@ def _execute_atomic_task(
     *,
     text2sql_handler: Callable,
     thinking_handler: Callable,
+    comtrade_handler: Optional[Callable] = None,
     generation_budget: Dict[str, int],
 ) -> Dict[str, Any]:
     """
     Execute one atomic task.
 
-    TEXT2SQL:
-        runs once.
+    TEXT2SQL / COMTRADE:
+        run once.
 
     THINKING:
         may return CONTINUE and generate additional tasks.
@@ -509,11 +519,18 @@ def _execute_atomic_task(
         )
     ).upper().strip()
 
+    # HS scope from the HS layer above: every task of a parent carries the parent's
+    # scope (DIRECT, SPLIT subqueries and Thinking-generated work alike).
+    if task.get("hs_scope") is None:
+        task["hs_scope"] = (
+            (task.get("parent_node") or {}).get("hs_scope")
+        )
+
     # --------------------------------------------------------
-    # TEXT2SQL is one-shot
+    # TEXT2SQL and COMTRADE are one-shot
     # --------------------------------------------------------
 
-    if executor == "TEXT2SQL":
+    if executor in ONE_SHOT_EXECUTORS:
 
         raw_result = route_trade_task(
             task=task,
@@ -521,6 +538,8 @@ def _execute_atomic_task(
                 text2sql_handler,
             thinking_handler=
                 thinking_handler,
+            comtrade_handler=
+                comtrade_handler,
         )
 
         result = (
@@ -531,7 +550,7 @@ def _execute_atomic_task(
             )
         )
 
-        # TEXT2SQL should not create a Thinking-style loop.
+        # Database executors must not create a Thinking-style loop.
         if (
             result["status"]
             == "CONTINUE"
@@ -541,7 +560,7 @@ def _execute_atomic_task(
                 task_id=task_id,
                 executor=executor,
                 error=(
-                    "TEXT2SQL returned CONTINUE. "
+                    f"{executor} returned CONTINUE. "
                     "Only THINKING may request "
                     "generated follow-up tasks."
                 ),
@@ -596,6 +615,8 @@ def _execute_atomic_task(
                 text2sql_handler,
             thinking_handler=
                 thinking_handler,
+            comtrade_handler=
+                comtrade_handler,
         )
 
         result = (
@@ -718,8 +739,15 @@ def _execute_atomic_task(
                 "thinking_iteration"
             ] = thinking_iteration
 
-            # Generated work may itself be TEXT2SQL
-            # or THINKING.
+            # Generated work does not go through the HS layer again; it
+            # inherits the HS scope of the task that generated it.
+            if generated_task.get("hs_scope") is None:
+                generated_task[
+                    "hs_scope"
+                ] = task.get("hs_scope")
+
+            # Generated work may itself be TEXT2SQL,
+            # COMTRADE or THINKING.
             generated_result = (
                 _execute_atomic_task(
                     generated_task,
@@ -727,6 +755,8 @@ def _execute_atomic_task(
                         text2sql_handler,
                     thinking_handler=
                         thinking_handler,
+                    comtrade_handler=
+                        comtrade_handler,
                     generation_budget=
                         generation_budget,
                 )
@@ -1177,6 +1207,7 @@ def execute_trade_parent(
     *,
     text2sql_handler: Callable,
     thinking_handler: Callable,
+    comtrade_handler: Optional[Callable] = None,
     max_generated_questions: int =
         MAX_THINKING_GENERATED_QUESTIONS,
 ) -> Dict[str, Any]:
@@ -1194,6 +1225,8 @@ def execute_trade_parent(
 
     DIRECT:
         parent → TEXT2SQL
+        or
+        parent → COMTRADE
         or
         parent → THINKING
 
@@ -1271,6 +1304,8 @@ def execute_trade_parent(
                 text2sql_handler,
             thinking_handler=
                 thinking_handler,
+            comtrade_handler=
+                comtrade_handler,
             generation_budget=
                 generation_budget,
         )
@@ -1409,6 +1444,8 @@ def execute_trade_parent(
                 text2sql_handler,
             thinking_handler=
                 thinking_handler,
+            comtrade_handler=
+                comtrade_handler,
             generation_budget=
                 generation_budget,
         )

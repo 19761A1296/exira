@@ -1,5 +1,6 @@
 """
-HS resolution layer (product -> HS codes). Replaces the old Gemma product resolver.
+HS resolution ladder (product -> HS codes). Used by hs_layer/hs_layer.py, which runs it
+ABOVE the three trade routes (text2sql, comtrade, thinking).
 
 STEP 0  parse_explicit_hs(): read every explicit HS code in the question and link it
         to its own product term. Terms are sorted into
@@ -16,16 +17,21 @@ LADDER  (per product term without a code; first hit wins)
                      a meaning not in the cache sends the term down the ladder again.
     -  CAP           only the first HS_LAYER_MAX_PRODUCTS terms that still need resolving
     2. PROFILE       exact item match in the company profile
-    3. COMPANY_DATA  company shipments, last 36 completed months, buyer or seller side,
-                     MATCH_ALL. One Sonar call keeps/rejects codes and groups the kept ones
-                     by meaning. Context decides the group, else most records, tie random.
-                     Top 10 codes by record count. All groups are cached.
-    4. WEB           Sonar maps the product to 6-digit HS from context (every question).
-    5. PICKER        old HS2 domain picker (only when ambiguous or everything failed).
+    3. COMPANY_DATA  company shipments (buyer OR seller), last HS_LOOKBACK_MONTHS months,
+                     product_description MATCH_ALL -> Sonar validator keeps the codes that
+                     ARE the product and groups them by meaning -> % RULE in the chosen group
+    4. ALL_RECORDS   same search over every company, same window -> validator -> % RULE
+    5. WEB           Sonar maps the product to 6-digit HS from context
+    6. PICKER        HS2 domain picker (driven by hs_layer.py)
 
-All LLM calls here use Sonar (perplexity/sonar). This module has no import-time
-dependency on text2sql_tool: run_sql / call_model / save_scope / normalize_key are
-passed in, which avoids a circular import.
+% RULE  (steps 3 and 4)
+    1 validated code            -> that code
+    2+ codes: share_1 - share_2 >= HS_DOMINANCE_GAP_PP percentage points
+                                -> the top code only
+    otherwise                   -> no winner, next step
+
+All LLM calls here use Sonar (perplexity/sonar). run_sql / call_model / save_scope /
+normalize_key are passed in, so this module does not import text2sql_tool.
 """
 
 from __future__ import annotations
@@ -53,7 +59,8 @@ HS_PARALLEL_WORKERS = int(os.getenv("HS_PARALLEL_WORKERS", "5"))
 HS_VALIDATOR_MAX_TOKENS = int(os.getenv("HS_VALIDATOR_MAX_TOKENS", "4000"))
 HS_WEB_MAX_TOKENS = int(os.getenv("HS_WEB_MAX_TOKENS", "1500"))
 HS_LAYER_MAX_PRODUCTS = int(os.getenv("HS_LAYER_MAX_PRODUCTS", "5"))
-HS_COMPANY_LOOKBACK_MONTHS = int(os.getenv("HS_COMPANY_LOOKBACK_MONTHS", "36"))
+HS_COMPANY_LOOKBACK_MONTHS = int(os.getenv("HS_LOOKBACK_MONTHS") or os.getenv("HS_COMPANY_LOOKBACK_MONTHS") or "24")
+HS_DOMINANCE_GAP_PP = float(os.getenv("HS_DOMINANCE_GAP_PP", "20"))
 HS_VALIDATOR_MAX_CANDIDATES = int(os.getenv("HS_VALIDATOR_MAX_CANDIDATES", "300"))
 HS_CONTEXT_MAX_CHARS = 2500
 
@@ -68,6 +75,7 @@ UNSCOPED_KEY = "hs_unscoped_terms"   # probe found no data: run without HS scope
 SRC_EXPLICIT = "EXPLICIT"
 SRC_PROFILE = "COMPANY_PROFILE"
 SRC_COMPANY_DATA = "COMPANY_DATA_VALIDATED"
+SRC_ALL_RECORDS = "ALL_RECORDS_VALIDATED"
 SRC_WEB = "WEB_SONAR_HS6"
 SRC_EXPLICIT_SHARED = "EXPLICIT_SHARED"
 SRC_PICKER = "HS_PICKER"
@@ -77,6 +85,7 @@ SOURCE_LABELS = {
     SRC_EXPLICIT_SHARED: "User-explicit HS (shared)",
     SRC_PROFILE: "Company profile",
     SRC_COMPANY_DATA: "Company data (Sonar validated)",
+    SRC_ALL_RECORDS: "All records (Sonar validated)",
     SRC_WEB: "Web (Sonar, HS6)",
     SRC_PICKER: "HS domain picker",
 }
@@ -261,30 +270,33 @@ def company_search_window(today: Optional[datetime.date] = None) -> Tuple[dateti
     return start, anchor
 
 
-def build_company_hs_sql(table: str, company: str, product: str,
+def build_company_hs_sql(table: str, company: Optional[str], product: str,
                          start: datetime.date, end: datetime.date) -> str:
+    """company given -> that company as buyer OR seller; company None -> every record."""
     company = (company or "").replace("\\", "\\\\").replace("'", "''").strip()
     product = (product or "").upper().replace("\\", "\\\\").replace("'", "''").strip()
+    company_filter = (f"""
+  AND (
+        td.seller_company = '{company}'
+        OR td.buyer_company = '{company}'
+      )""" if company else "")
+    limit = "" if company else f"\nLIMIT {HS_VALIDATOR_MAX_CANDIDATES}"
     return f"""
 SELECT
     td.hs_code AS HS_CODE,
     COUNT(*) AS RECORD_COUNT,
     MIN(td.product_description_norm) AS SAMPLE_DESCRIPTION
 FROM {table} td
-WHERE td.shipping_date BETWEEN '{start.isoformat()}' AND '{end.isoformat()}'
-  AND (
-        td.seller_company = '{company}'
-        OR td.buyer_company = '{company}'
-      )
+WHERE td.shipping_date BETWEEN '{start.isoformat()}' AND '{end.isoformat()}'{company_filter}
   AND td.product_description_norm MATCH_ALL '{product}'
   AND td.hs_code IS NOT NULL
   AND td.hs_code <> ''
 GROUP BY td.hs_code
-ORDER BY RECORD_COUNT DESC
+ORDER BY RECORD_COUNT DESC{limit}
 """.strip()
 
 
-def search_company_hs(run_sql: Callable, table: str, company: str, product: str,
+def search_company_hs(run_sql: Callable, table: str, company: Optional[str], product: str,
                       start: datetime.date, end: datetime.date) -> Dict[str, Any]:
     sql = build_company_hs_sql(table, company, product, start, end)
     t0 = time.time()
@@ -591,7 +603,7 @@ USER QUESTION: {question}
 CONVERSATION / FLOW CONTEXT:
 {context}
 
-The codes below were found in the company's own shipment records because the word(s)
+The codes below were found in {where} because the word(s)
 of the product appear in the shipment description. Each row: full HS code as stored
 (national extension), number of shipment rows, one sample description.
 
@@ -686,11 +698,12 @@ def _choose_group(groups: Dict[str, Dict[str, Any]], context_group: Optional[str
 
 
 def validate_candidates(call_model: Callable, product: str, question: str, context: str,
-                        candidates: List[Dict[str, Any]]) -> Dict[str, Any]:
+                        candidates: List[Dict[str, Any]],
+                        where: str = "the company's own shipment records") -> Dict[str, Any]:
     cands = candidates[:HS_VALIDATOR_MAX_CANDIDATES]
     prompt = VALIDATION_PROMPT.format(
         product=product, question=question or "(none)", context=context or "(none)",
-        candidates=json.dumps(cands, ensure_ascii=False),
+        candidates=json.dumps(cands, ensure_ascii=False), where=where,
     )
     out: Dict[str, Any] = {
         "model": HS_VALIDATOR_MODEL, "status": "ERROR", "kept": [], "rejected": [],
@@ -752,6 +765,41 @@ def validate_candidates(call_model: Callable, product: str, question: str, conte
         "choice_reason": why,
         "groups": sorted(groups.values(), key=lambda g: -g["record_count"]),
     })
+    return out
+
+
+def apply_dominance(kept: List[Dict[str, Any]], group: str,
+                    gap_pp: float = HS_DOMINANCE_GAP_PP) -> Dict[str, Any]:
+    """% RULE inside one meaning group of validated codes.
+
+    1 code -> winner. 2+ codes -> the top code wins only if its share of the group's
+    records is at least gap_pp percentage points above the second code's share.
+    """
+    rows = sorted(
+        [(k["hs_code"], int(k.get("record_count") or 0)) for k in kept if k.get("group") == group],
+        key=lambda x: -x[1],
+    )
+    total = sum(n for _, n in rows)
+    shares = [{"hs_code": c, "records": n, "share_pct": round(n * 100.0 / total, 2) if total else 0.0}
+              for c, n in rows]
+    out: Dict[str, Any] = {"group": group, "shares": shares[:10], "codes": len(rows),
+                           "gap_pp": None, "required_gap_pp": gap_pp, "winner": None}
+    if not rows:
+        out["reason"] = "no validated code in this meaning"
+        return out
+    if len(rows) == 1:
+        out["winner"] = rows[0][0]
+        out["reason"] = "only one validated code"
+        return out
+    gap = round(shares[0]["share_pct"] - shares[1]["share_pct"], 2)
+    out["gap_pp"] = gap
+    if gap >= gap_pp:
+        out["winner"] = rows[0][0]
+        out["reason"] = (f"top code {shares[0]['share_pct']}% vs second {shares[1]['share_pct']}%: "
+                         f"gap {gap} >= {gap_pp} points")
+    else:
+        out["reason"] = (f"top code {shares[0]['share_pct']}% vs second {shares[1]['share_pct']}%: "
+                         f"gap {gap} < {gap_pp} points, no clear winner")
     return out
 
 
@@ -1005,46 +1053,81 @@ def _cache_lookup(memory: Dict[str, Any], key: str) -> Optional[str]:
 # =========================================================
 # LADDER
 # =========================================================
+def _data_step(call_model: Callable, run_sql: Callable, table: str, company: Optional[str],
+               term: str, query: str, context: str, start: datetime.date, end: datetime.date,
+               step: str, source: str) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
+    """One data step (COMPANY_DATA when company is given, ALL_RECORDS when it is None):
+    search -> Sonar validator -> % RULE. Returns (step record, outcome or None)."""
+    res = search_company_hs(run_sql, table, company, term, start, end)
+    who = f"{company}'s shipments" if company else "all shipments"
+    if not res["ok"]:
+        return ({"step": step, "outcome": "ERROR", "note": res["error"][:300],
+                 "detail": {"sql": res["sql"]}}, None)
+    if not res["rows"]:
+        return ({"step": step, "outcome": "MISS", "note": f"0 of {who} match this product",
+                 "detail": {"sql": res["sql"], "elapsed_ms": res["elapsed_ms"]}}, None)
+
+    where = ("the company's own shipment records" if company
+             else "shipment records of all companies")
+    v = validate_candidates(call_model, term, query, context, res["rows"], where=where)
+    detail: Dict[str, Any] = {
+        "sql": res["sql"], "elapsed_ms": res["elapsed_ms"], "candidates": res["rows"][:50],
+        "candidates_total": len(res["rows"]),
+        "validator": {k: v.get(k) for k in (
+            "model", "status", "kept", "rejected", "groups", "context_group", "chosen_group",
+            "choice_reason", "error", "elapsed_ms", "candidates_sent", "candidates_total")},
+    }
+    if v["status"] != "OK" or not v["groups"]:
+        note = {"NONE": "no candidate code is the product itself",
+                "ERROR": "validator call failed: " + (v.get("error") or "")}.get(v["status"], v["status"])
+        return {"step": step, "outcome": "MISS", "note": note, "detail": detail}, None
+
+    chosen = v["chosen_group"]
+    rule = apply_dominance(v["kept"], chosen)
+    detail["dominance"] = rule
+    if not rule["winner"]:
+        return ({"step": step, "outcome": "MISS",
+                 "note": f"\"{chosen}\" ({v['choice_reason']}): {rule['reason']}", "detail": detail}, None)
+
+    code = rule["winner"]
+    records = next((s["records"] for s in rule["shares"] if s["hs_code"] == code), None)
+    note = f"\"{chosen}\" ({v['choice_reason']}): {rule['reason']} -> {code}"
+    # Only the chosen meaning is cached; other meanings resolve again when asked for.
+    groups = [{"meaning": chosen, "hs_codes": [code], "record_count": records}]
+    return ({"step": step, "outcome": "HIT", "note": note, "detail": detail},
+            {"source": source, "groups": groups, "chosen": chosen})
+
+
 def _remote_ladder(call_model: Callable, run_sql: Callable, table: str, company: Optional[str],
                    term: str, query: str, context: str, start: datetime.date, end: datetime.date,
                    wanted_new_meaning: bool,
                    other_products: Optional[List[Tuple[str, List[str]]]] = None) -> Dict[str, Any]:
-    """COMPANY_DATA then WEB for one term. Pure (no session access) so it can run in a thread."""
+    """COMPANY_DATA -> ALL_RECORDS -> WEB for one term. Pure (no session access) so it can
+    run in a thread."""
     steps: List[Dict[str, Any]] = []
     result: Dict[str, Any] = {"term": term, "steps": steps, "outcome": None}
 
+    # 3. COMPANY_DATA
     if company:
-        res = search_company_hs(run_sql, table, company, term, start, end)
-        if not res["ok"]:
-            steps.append({"step": "COMPANY_DATA", "outcome": "ERROR", "note": res["error"][:300],
-                          "detail": {"sql": res["sql"]}})
-        elif not res["rows"]:
-            steps.append({"step": "COMPANY_DATA", "outcome": "MISS",
-                          "note": f"0 shipments of {company} match this product",
-                          "detail": {"sql": res["sql"], "elapsed_ms": res["elapsed_ms"]}})
-        else:
-            v = validate_candidates(call_model, term, query, context, res["rows"])
-            detail = {
-                "sql": res["sql"], "elapsed_ms": res["elapsed_ms"], "candidates": res["rows"],
-                "validator": {k: v.get(k) for k in (
-                    "model", "status", "kept", "rejected", "groups", "context_group", "chosen_group",
-                    "choice_reason", "error", "elapsed_ms", "candidates_sent", "candidates_total")},
-            }
-            if v["status"] == "OK" and v["groups"]:
-                chosen = next(g for g in v["groups"] if g["meaning"] == v["chosen_group"])
-                note = (f"{len(v['groups'])} meaning(s); picked \"{chosen['meaning']}\" by {v['choice_reason']}"
-                        f" ({chosen['record_count']} records, {len(chosen['hs_codes'])} code(s))")
-                steps.append({"step": "COMPANY_DATA", "outcome": "HIT", "note": note, "detail": detail})
-                result["outcome"] = {"source": SRC_COMPANY_DATA, "groups": v["groups"],
-                                     "chosen": chosen["meaning"]}
-                return result
-            note = {"NONE": "no candidate code is the product itself",
-                    "ERROR": "validator call failed: " + (v.get("error") or "")}.get(v["status"], v["status"])
-            steps.append({"step": "COMPANY_DATA", "outcome": "MISS", "note": note, "detail": detail})
+        rec, outcome = _data_step(call_model, run_sql, table, company, term, query, context,
+                                  start, end, "COMPANY_DATA", SRC_COMPANY_DATA)
+        steps.append(rec)
+        if outcome:
+            result["outcome"] = outcome
+            return result
     else:
         steps.append({"step": "COMPANY_DATA", "outcome": "SKIPPED",
                       "note": "no company profile / company_name"})
 
+    # 4. ALL_RECORDS
+    rec, outcome = _data_step(call_model, run_sql, table, None, term, query, context,
+                              start, end, "ALL_RECORDS", SRC_ALL_RECORDS)
+    steps.append(rec)
+    if outcome:
+        result["outcome"] = outcome
+        return result
+
+    # 5. WEB
     w = web_lookup_hs6(call_model, term, query, context, other_products)
     wdetail = {k: w.get(k) for k in ("model", "status", "interpretation", "hs6", "removed_other_product_codes",
                                      "error", "elapsed_ms")}
