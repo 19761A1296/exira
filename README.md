@@ -107,3 +107,6 @@ S.pending_clarify?   S.selecting?   from a button?         typed
 Commands:
 python -m src.run_pipeline 
 streamlit run app.py 
+
+
+// python -m trade_decision.comtrade.comtrade_ref --refresh

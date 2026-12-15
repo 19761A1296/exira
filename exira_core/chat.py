@@ -59,6 +59,15 @@ def build_memory() -> dict:
     }
 
 
+def country_options(parsed: dict) -> list:
+    """Exact country names offered by comtrade's "did you mean" question (data.options),
+    so they are shown as buttons as-is instead of being re-derived from the question text."""
+    data = parsed.get("trace") or {}
+    if isinstance(data, dict) and data.get("kind") == "country_pick":
+        return [str(o) for o in data.get("options") or [] if str(o).strip()][:3]
+    return []
+
+
 def consume(
     resp: dict
 ) -> dict:
@@ -783,7 +792,7 @@ def _comtrade_task_handler(task: dict) -> dict:
 
     if task.get("subquery_id") and COMTRADE.clarification_pending(S.sid):
         asked = "\n".join(t for t in parsed["texts"] if t).strip()
-        opts = options_from(asked) or (parsed["options"] or [])[:3]
+        opts = country_options(parsed) or options_from(asked) or (parsed["options"] or [])[:3]
         pick = opts[0] if opts else question
         print(f"[COMTRADE] {task.get('task_id')} clarification auto-answered: {pick}")
         parsed = consume(COMTRADE.send(S.sid, pick))
@@ -794,7 +803,7 @@ def _comtrade_task_handler(task: dict) -> dict:
         for t in parsed["texts"]:
             push_turn("assistant", t)
 
-        opts = options_from(asked) or (parsed["options"] or S.options)[:3]
+        opts = country_options(parsed) or options_from(asked) or (parsed["options"] or S.options)[:3]
 
         if not opts:
             return {

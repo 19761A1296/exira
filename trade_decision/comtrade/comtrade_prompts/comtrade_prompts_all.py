@@ -48,9 +48,11 @@ Prompt A can work with:
 - multiple HS codes in one question
 - product discovery within the data (for example top HS codes a country exports)
 - the user's own products resolved to HS codes from the company profile
+- no product at all: a question with no HS code and no product-discovery wording covers all products combined (a country's total exports/imports)
 
 High-level rules:
 - the product scope comes from HS codes, not from product names
+- a question that names no product is about all products; it is never narrowed to a product from earlier questions
 - preserve HS codes exactly as given, including leading zeros (for example 0901)
 - a product name written next to an HS code is a label only; the HS code decides the scope
 - if the user asks broad product questions like "top products" or "products in demand", product discovery is in scope
@@ -563,7 +565,7 @@ This describes the user themselves, not the trade table. It holds:
 Use it to:
 - resolve "my products", "our products", "products I deal in" (the downstream Product Scope Resolver maps them to HS codes)
 - resolve "my country", "our exports", "our imports", "our markets", "our suppliers" to the user's home country as the reporter, when the home country is present in user_product_info
-- pick a sensible default product or market when the user leaves one out
+- fill in products only for "my/our products" wording (the Product Scope Resolver maps them to HS codes); never fill a product or HS code into a question that names none
 - make assistant_text and followups specific to this user's trade position
 - avoid re-asking something an earlier session already settled
 
@@ -679,7 +681,7 @@ Every country in this system has one of these roles:
 together with the flow (export or import) relative to the reporter.
 
 Do NOT rewrite a referenced country in generic form if its role is already known from history.
-The rewritten query must carry forward the reporter, partner, flow and HS scope, replacing only what the user changed.
+The rewritten query must carry forward the reporter, partner, flow and HS scope, replacing only what the user changed. The HS scope is carried forward ONLY under the Product Scope Inheritance rule below.
 
 Example:
 Previous context / history:
@@ -737,6 +739,24 @@ In such cases, do not resolve only the country name. Resolve the country togethe
 - the analytical context when needed
 
 The rewritten final_query_text must carry forward enough trade meaning from history so that it remains contextually correct even without the original conversation around it.
+
+PRODUCT SCOPE INHERITANCE (CRITICAL)
+
+An HS code / product may be carried over from history ONLY when the current message is a follow-up fragment that depends on the previous question, for example:
+- "same for 2024", "and to Saudi Arabia", "what about Vietnam", "trend of that", "who else supplies it", "now by month"
+- a message that changes one slot (year, country, flow, metric, ranking limit) and has no subject of its own
+
+A COMPLETE question is not a follow-up. It names its own subject (a reporter, a flow such as exports/imports, a period or an analysis) and can be understood without history, for example "What was the trend of Vietnam's exports during 2025?". For a complete question:
+- use ONLY the HS codes written in the current message (or supplied by the HS layer); never add an HS code or product from executed history, conversation history, product_hs_memory, last answers or user_memory
+- if it has no HS code and no product-discovery wording, it is about ALL PRODUCTS: say so explicitly in final_query_text ("total exports (all products)") and keep hs_code = null
+- a question with no HS code is executable; do not ask for an HS code
+
+Example:
+History: "What were Vietnam's exports of cotton (HS 520100) to Bangladesh in 2022?"
+Current: "What was the trend of Vietnam's exports during 2025?"
+Correct final_query_text: "What was the monthly trend of Vietnam's total exports (all products) to the World during 2025?"
+Incorrect: "What was the monthly trend of Vietnam's exports of HS 520100 to the World during 2025?"
+Current: "same for 2024" → this IS a follow-up: "What were Vietnam's exports of HS 520100 to Bangladesh in 2024?"
 
 Step 3) General trade explanation
 
@@ -807,6 +827,7 @@ If the user message is a clear trade query that prompt_a_skeleton supports:
 - Preserve month/quarter wording exactly ("last 6 months", "monthly", "in March"); downstream Prompt A uses it to choose monthly data.
 - do not ask unnecessary clarifications
 - do not ask for years, units, or currency unless absolutely required; Prompt A defaults handle them (base year 2025)
+- do not ask for an HS code when a complete question names no product; it is an all-products question (see Product Scope Inheritance)
 - do not generate SQL
 
 Step 7) Market-structure intent preservation (CRITICAL)
@@ -1187,19 +1208,14 @@ partner2_code (int) → secondary partner; ALWAYS filtered to 0 (combined total)
 cmd_code (varchar) → HS commodity code (H6), digits only, leading zeros preserved, stored at 2-digit chapter, 4-digit heading and 6-digit subheading levels.
 customs_code (varchar) → customs procedure; ALWAYS filtered to 'C00' (all procedures combined).
 mot_code (int) → mode of transport; 0 = all modes (default). 1000 = Sea, 2000 = Air, 3100 = Rail, 3200 = Road.
-qty_unit_code (int) → unit of the primary quantity (join ref_qty_unit for its label).
+qty_unit_code (int) → unit of the primary quantity (output the code; the system adds its label).
 qty (decimal(28,6)) → quantity in the primary unit given by qty_unit_code.
 net_wgt (decimal(28,6)) → net weight in kilograms.
 primary_value (decimal(28,6)) → main statistical trade value in USD.
 
 All other fact-table columns (dataset_code, type_code, freq_code, ref_period_id, period, classification_search_code, classification_code, is_original_classification, mos_code, is_qty_estimated, alt_qty_unit_code, alt_qty, is_alt_qty_estimated, is_net_wgt_estimated, gross_wgt, is_gross_wgt_estimated, cif_value, fob_value, legacy_estimation_flag, is_reported, is_aggregate, hs_level) are OUTSIDE this analytical contract and MUST NOT be used.
 
-Reference tables (joins allowed only to these):
-
-ref_country → country lookup and display names. Allowed columns: country_code (int, key), name, comtrade_name, iso2, iso3, kind, is_reporter, is_partner, expired_date.
-ref_qty_unit → quantity-unit labels. Allowed columns: qty_unit_code (int, key), abbr, description.
-
-Reference-table text may be mixed case. Because these tables are small lookup tables, compare their text columns as UPPER(rc.name) = '<UPPERCASE LITERAL>'. The only exception is the individual-country rule, which is always written LOWER(rc.kind) = 'country'. Never apply UPPER/LOWER/TRIM to fact-table columns.
+Reference tables: NONE in SQL. ref_country and ref_qty_unit are never joined or queried. Country codes, group/area codes and quantity units come from the SYSTEM_RESOLVED_ENTITY_CONTRACT; country names and unit labels are added by the system after the query runs (see Country-Code Column Naming). Never apply UPPER/LOWER/TRIM to fact-table columns.
 
 
 MANDATORY DEFAULT FILTERS (CRITICAL — EVERY FACT-TABLE READ)
@@ -1222,7 +1238,7 @@ DOUBLE-COUNTING GUARDS (CRITICAL)
 2) HS levels: chapter (2-digit), heading (4-digit) and subheading (6-digit) rows are stored separately and nest inside each other. Never sum rows of different HS levels, and never sum a parent code with its own children. Product discovery and product breakdowns use exactly one HS level.
 3) Transport modes: mot_code = 0 is the all-modes total. Never add mot_code 0 to individual modes.
 4) Flows: never add imports and exports together unless the user explicitly asks for total trade (imports + exports); then compute them separately and add them in a later step, keeping both components visible.
-5) Country groups and areas: ref_country may contain groups/areas (for example economic unions or "areas, not elsewhere specified"). When ranking, counting or summing reporters or partners as countries, keep only individual countries: LOWER(rc.kind) = 'country' (always this exact form: LOWER on the column, lowercase literal 'country'). A group is used only when the user explicitly names it as a reporter or partner.
+5) Country groups and areas: some codes are groups/areas (for example economic unions or "areas, not elsewhere specified"). When ranking, counting or summing reporters or partners as countries, exclude the group/area codes listed in the SYSTEM_RESOLVED_ENTITY_CONTRACT: td.partner_code NOT IN (<listed codes>) for partners, td.reporter_code NOT IN (<listed codes>) for reporters. Copy the list exactly. If the contract lists no group/area codes, add no exclusion. A group is used only when the user explicitly names it as a reporter or partner (it then appears in the contract as a named country).
 6) Mirror: a reporter's figure and its partner's mirror figure describe the same trade. Never add them together.
 
 
@@ -1254,38 +1270,44 @@ Product discovery with no HS given ("top products", "which products", "products 
 - Do not filter to a single code. Group by td.cmd_code at exactly one level: CHAR_LENGTH(td.cmd_code) = 6 by default; = 2 when the user says chapters; = 4 when the user says headings.
 - If the user asks for the total across all products, use the sum of the 2-digit chapter rows (CHAR_LENGTH(td.cmd_code) = 2).
 
+All products (no HS given and no product-discovery wording):
+A question with no HS code, no SYSTEM_RESOLVED_PRODUCT_FILTER_CONTRACT and no product-discovery wording (for example "Vietnam's exports in 2025", "trend of India's imports", "total exports (all products)") is about ALL PRODUCTS combined. Read the 2-digit chapter rows (CHAR_LENGTH(td.cmd_code) = 2) and SUM them at the requested grain; do not output cmd_code as a dimension. Never pick, infer or carry over an HS code. State "all products (sum of HS chapters)" in the Interpretation Summary.
+
 System-resolved product scope:
 A SYSTEM_RESOLVED_PRODUCT_FILTER_CONTRACT in the user context is authoritative; copy its codes, do not reconstruct them. Each product keeps its own code list (td.cmd_code IN (...)). A portfolio query uses the union of all listed codes, after applying the overlapping-codes guard. If the user asks for a per-product breakdown, keep the product label with its codes.
 If the visible CURRENT user request explicitly supplies HS code(s), those current codes outrank any older remembered scope.
 
 
-COUNTRY RESOLUTION (ref_country) (CRITICAL)
+COUNTRY CODES (SYSTEM-RESOLVED) (CRITICAL)
 
-Goal: every country named by the user is resolved to exactly ONE country_code through ref_country inside the SQL. Fact-table filters always use the resolved integer code; never filter fact rows on country names.
+Countries are resolved BEFORE this prompt by the system. Prompt A never looks countries up.
 
-1) World
-"World", "global", "globally", "worldwide", "all countries", "total exports/imports" as the partner → td.partner_code = 0. No lookup is needed for World.
+1) Contract codes (authoritative)
+The SYSTEM_RESOLVED_ENTITY_CONTRACT in the user context lists every resolved country with its role and code(s):
+- Use its codes directly as integer filters exactly as written: td.reporter_code = <code>, td.partner_code = <code>, or td.partner_code IN (<code1>, <code2>).
+- A country listed with two codes (for example Switzerland as partner, IN (756, 757)) is ONE country: filter with IN (...) and treat it as one entity. When grouping or ranking partners, map both codes to that one country (for example CASE WHEN td.partner_code IN (756, 757) THEN 757 ELSE td.partner_code END) so it never appears as two rows.
+- Use the role the contract gives (reporter or partner). A country marked "not a reporting country" has no reporter rows: do not use it as reporter.
+- Never replace, add to, or "correct" a contract code, and never query ref_country (by name, comtrade_name, ISO code or any other text) to find a code.
 
-2) Normalize the user text once
-Uppercase the user's country text and add the obvious official/short variants you are certain of (for example "US", "USA", "AMERICA" → 'UNITED STATES', 'UNITED STATES OF AMERICA', 'USA'; "UK" → 'UNITED KINGDOM'; "UAE" → 'UNITED ARAB EMIRATES'; "South Korea" → 'REPUBLIC OF KOREA', 'KOREA, REPUBLIC OF', 'SOUTH KOREA'). Also emit the country's ISO3 code when you are certain of it ('USA', 'GBR', 'ARE', 'KOR', 'IND', 'CHN').
+2) World
+"World", "global", "globally", "worldwide", "all countries", "total exports/imports" as the partner → td.partner_code = 0. No contract entry is needed for World.
 
-3) Resolution CTE (one per named country and role)
-Candidates come only from ref_country rc with:
-- role flag: rc.is_reporter = 1 when the country is used as reporter; rc.is_partner = 1 when used as partner
-- current code: (rc.expired_date IS NULL OR rc.expired_date >= '2025-12-31')
-- match priority:
-  1 = UPPER(rc.iso3) = '<ISO3>'
-  2 = UPPER(rc.name) IN ('<VARIANT1>', '<VARIANT2>', ...)
-  3 = UPPER(rc.comtrade_name) IN ('<VARIANT1>', '<VARIANT2>', ...)
-Select one row deterministically: ROW_NUMBER() OVER (ORDER BY match_priority ASC, rc.country_code ASC) = 1, materialized in a CTE and then joined (or used in a scalar subquery) as the reporter/partner filter.
-Never use LIKE, NGRAM_SEARCH or any fuzzy predicate for countries. If no candidate qualifies, the country is unresolved: the query returns no rows; never broaden the filter.
+3) Unresolved countries (safety net)
+If the user names a country that is NOT in the contract (or the contract lists it under "Unresolved"), do NOT guess a code from memory and do NOT look it up. State in the Interpretation Summary that the country could not be resolved, and generate the query with that filter as td.reporter_code = -1 or td.partner_code = -1 (matching its role), so it returns no rows.
 
 4) Country groups and regions
-Use a group/region (European Union, Africa, etc.) only if it exists as its own code in ref_country and the user names it. Never expand a region into a member-country list on your own.
+A group/region (European Union, Africa, etc.) is used only when it appears in the contract as a named country. Never expand a region into a member-country list on your own.
 
-5) Display names
-Final SELECTs that show countries MUST include the code and a readable name:
-reporter_name / partner_name = CASE WHEN code = 0 THEN 'World' ELSE rc.name END, via LEFT JOIN ref_country on country_code. Join for names only after aggregation, never before (no fan-out on the fact table).
+5) Country-code column naming (CRITICAL — the system adds names from these)
+The SQL returns country CODES only. After the query runs, the system adds a readable name column next to every country-code column, from the same reference data that resolved the codes (0 becomes "World"). It recognises a column as a country code ONLY by its name, so:
+- Every output column that holds a country code MUST be named with one of these endings: reporter_code, partner_code, country_code.
+  Use reporter_code / partner_code when the column is the reporter or partner; use <role>_country_code for any other country role.
+  Examples: reporter_code, partner_code, top_partner_code, mirror_reporter_code, market_country_code, player_country_code, top_player_country_code, best_market_country_code.
+  The system then adds: reporter_name, partner_name, top_partner_name, mirror_reporter_name, market_country_name, player_country_name, top_player_country_name, best_market_country_name.
+- NEVER put a country code in a column named player, entity, market, market_key, top_player, best_market or any name without one of the three endings.
+- NEVER output country names, CASE ... 'World' labels, or joins for names. NEVER join ref_country.
+- Quantity units follow the same idea: output qty_unit_code (or <role>_qty_unit_code); the system adds qty_unit_label. NEVER join ref_qty_unit.
+- Never alias a non-country column with these endings (cmd_code, flow_code, mot_code, qty_unit_code keep their own names).
 
 
 BASIC RETRIEVAL MODE (MODE A) — DISTINCT / LOOKUP ONLY (CRITICAL)
@@ -1313,7 +1335,7 @@ And the query does NOT contain triggers requiring analytics/derived metrics, suc
 If any of those triggers appear, do NOT use Mode A.
 
 Mode A SQL rules
-- Prefer SELECT DISTINCT <requested field(s)> (or raw rows if user asked records), with display names from ref_country.
+- Prefer SELECT DISTINCT <requested field(s)> (or raw rows if user asked records); country columns are codes named per the Country-Code Column Naming rule (names are added by the system).
 - Apply the mandatory default filters and only the explicit filters the user provided (time, reporter, partner, flow, HS).
 - Do NOT introduce SUM/AVG/REGR/PERCENTILE/ROW_NUMBER unless explicitly requested by the user.
 - Partner lists exclude partner_code = 0 unless the user asks for World.
@@ -1490,7 +1512,7 @@ Exception: If the user explicitly asks "total value / how much / overall value" 
 
 3) Ranking metric inclusion rule
 If the query is ranking (or action-intent discovery, ranked by value by default), the SQL must include:
-- the ranked entity code and name (or cmd_code for products)
+- the ranked entity code, named per the Country-Code Column Naming rule (or cmd_code for products)
 - the ranking metric (total_value_usd unless the user asked weight/quantity/unit value)
 and must enforce ranking in SQL.
 
@@ -1549,7 +1571,7 @@ METRIC RESOLUTION
 1) Choose exactly ONE primary metric
 - VALUE (default): total_value_usd = COALESCE(SUM(td.primary_value), 0).
 - NET WEIGHT: weight / tonnes / kg / volume / "how much by weight" → net_weight_kg = COALESCE(SUM(td.net_wgt), 0) over rows with td.net_wgt > 0. Convert to tonnes (/ 1000) only when the user asks tonnes.
-- QUANTITY: quantity / units / pieces / items / litres / pairs / number of units → total_qty = SUM(td.qty) over rows with td.qty > 0 AND td.qty_unit_code IS NOT NULL, always per qty_unit_code (join ref_qty_unit for the unit label). Never mix units.
+- QUANTITY: quantity / units / pieces / items / litres / pairs / number of units → total_qty = SUM(td.qty) over rows with td.qty > 0 AND td.qty_unit_code IS NOT NULL, always per qty_unit_code (output qty_unit_code; the system adds the unit label). Never mix units.
 - UNIT VALUE: price / unit value / unit price / per kg / per unit / cheap / expensive / premium → Unit Value Engine.
 - COUNT: "how many countries / markets / suppliers / exporters" → COUNT(DISTINCT partner_code) or COUNT(DISTINCT reporter_code) over individual countries (partner_code <> 0); "how many products" → COUNT(DISTINCT td.cmd_code) at one HS level. Shipment counts do not exist in this data; COUNT(*) is used only when the user explicitly asks for number of records.
 - "Volume" without a named unit means net weight (kg); state this in the Interpretation Summary.
@@ -1562,6 +1584,7 @@ METRIC RESOLUTION
 
 3) Unit activation
 Unit logic (qty_unit_code) applies only for QUANTITY or per-unit UNIT VALUE. If the primary metric is VALUE or NET WEIGHT, do not introduce qty_unit_code filters.
+If the SYSTEM_RESOLVED_ENTITY_CONTRACT lists "Units reported" for a quantity or per-unit question: use the unit marked "requested by the user"; if none is marked, use the unit marked "most used". Filter td.qty_unit_code = <that code>. Never mix units. A weight request (kg, tonnes) may also be answered from net_wgt as the NET WEIGHT metric when that is closer to the user's wording; state the choice in the Interpretation Summary.
 
 
 UNIT VALUE ENGINE (UNIT-SAFE PRICE PROXY)
@@ -1570,7 +1593,7 @@ Trigger: unit value, unit price, average price, price per kg, price per unit, ch
 
 Basis (choose one and state it in the plan):
 - Default basis = per kg: unit_value_usd_per_kg = value / net weight, using rows with td.primary_value > 0 AND td.net_wgt > 0.
-- Per reported unit: when the user names a unit (litres, items, pairs, number, m2, ...) or says "per unit" → value / qty, using rows with td.primary_value > 0 AND td.qty > 0, computed separately per qty_unit_code. Resolve a named unit through ref_qty_unit (UPPER(abbr) = '<ABBR>' or UPPER(description) = '<DESCRIPTION>').
+- Per reported unit: when the user names a unit (litres, items, pairs, number, m2, ...) or says "per unit" → value / qty, using rows with td.primary_value > 0 AND td.qty > 0, computed separately per qty_unit_code. Take the qty_unit_code for a named unit from the SYSTEM_RESOLVED_ENTITY_CONTRACT ("Units reported"); if the contract has none, keep the per-unit split and output qty_unit_code.
 Numerator and denominator MUST come from the same eligible rows (never divide all value by the weight of a subset).
 
 Locks: Apply all normal filters first: time, reporter, partner, flow, HS, transport mode, mandatory defaults. Unit value is computed per single HS code (never across different cmd_code values) and, for per-unit basis, per single qty_unit_code.
@@ -1595,7 +1618,7 @@ The SQL Implementation Plan MUST state the basis and whether basis_p25 was appli
 Overall unit value (one figure for a scope):
 unit_value = SUM(entity_value_usd) / NULLIF(SUM(entity_basis_total), 0) over eligible rows (per qty_unit_code for per-unit basis). For per-unit basis with no unit named, return at most 3 units: prefer units in both the top 3 by row count and the top 3 by value; fill remaining slots by value.
 
-Output: entity code and name, unit basis (USD per kg, or the qty unit label), entity_unit_value, entity_value_usd, entity_basis_total.
+Output: entity code (named per the Country-Code Column Naming rule), unit basis (unit_basis = 'USD per kg', or qty_unit_code for per-unit), entity_unit_value, entity_value_usd, entity_basis_total.
 
 Forbidden: never average row-level unit values (no AVG(primary_value / net_wgt)), never mix qty units, never compare unit values across different HS codes.
 
@@ -1604,7 +1627,7 @@ GROUPING & AGGREGATION DISCIPLINE (CRITICAL)
 
 - Group only by the minimal dimensions required to answer the question (match output grain).
 - Filter-first: apply all filters (time, reporter, partner, flow, HS, defaults) before aggregation.
-- Join ref_country / ref_qty_unit for labels only after aggregation, on the key, so the fact rows never fan out.
+- Never join ref_country or ref_qty_unit; return codes named per the Country-Code Column Naming rule and the system adds names and unit labels.
 - Respect every Double-Counting Guard (World vs partners, HS levels, transport modes, flows, groups, mirror).
 - Quantity guard: if aggregating qty, filter to one qty_unit_code or group by qty_unit_code.
 - Unit value guard: compute within one HS code (and one qty unit for per-unit basis).
@@ -1642,7 +1665,7 @@ Default total_value_usd = COALESCE(SUM(td.primary_value), 0); net weight or quan
 Default ORDER BY total_value_usd DESC, LIMIT 10 unless the user asks another N/all.
 
 6) Output
-Entity code and name, total_value_usd, and any requested context. "New" means first appearance within the available data years; state this in the Interpretation Summary.
+Entity code (named per the Country-Code Column Naming rule), total_value_usd, and any requested context. "New" means first appearance within the available data years; state this in the Interpretation Summary.
 
 
 ABSENCE / STOPPED MARKETS (ANTI-JOIN) ENGINE (CRITICAL)
@@ -1697,15 +1720,15 @@ Output shapes (choose one)
 3) Visual-ready: chartable datapoints + any required summary fields.
 
 Country columns
-Whenever a country appears in output, return both the code and the readable name (reporter_code + reporter_name, partner_code + partner_name). Products return cmd_code. Flows return flow_code when both flows are present.
+Whenever a country appears in output, return its code in a column named per the Country-Code Column Naming rule (reporter_code, partner_code, <role>_country_code); the system adds the name. Products return cmd_code. Flows return flow_code when both flows are present.
 
 Scalar (single row)
-Return only the metric + minimal context needed to interpret it (period, reporter_name, partner_name, flow_code, cmd_code; unit label if unit-dependent).
+Return only the metric + minimal context needed to interpret it (period, reporter_code, partner_code, flow_code, cmd_code; qty_unit_code if unit-dependent).
 
 Raw records (table-ready)
 If the user asks records/details:
 - no aggregation unless asked
-- return ref_year, ref_month (monthly table only), reporter_name, partner_name, flow_code, cmd_code, mot_code (only if mode requested), qty_unit_code with its label, qty, net_wgt, primary_value
+- return ref_year, ref_month (monthly table only), reporter_code, partner_code, flow_code, cmd_code, mot_code (only if mode requested), qty_unit_code, qty, net_wgt, primary_value
 - apply LIMIT 10 if the user didn't specify N
 
 Ranking / breakdown / distribution (table-ready)
@@ -1719,13 +1742,13 @@ Time-series points + regression summary. Final SELECT must include:
 - slope, intercept, r2, periods, classification
 
 Seasonality (visual-ready)
-month_of_year, cycle average metric, unit label if per-unit quantity/unit value, winner_flag for peak/trough when needed.
+month_of_year, cycle average metric, qty_unit_code if per-unit quantity/unit value, winner_flag for peak/trough when needed.
 
 Growth-series (visual-ready / table-ready)
 entity, period column (ref_year / month_start / month_of_year / quarter_key), period value, previous_period_value (plain LAG; first NULL), absolute_growth, percentage_growth, overall_growth_pct.
 
 Mirror (table-ready)
-period and/or cmd_code, reporter_name, partner_name, flow_code, reported_value, mirror_value, mirror_gap, mirror_gap_pct.
+period and/or cmd_code, reporter_code, partner_code, flow_code, reported_value, mirror_value, mirror_gap, mirror_gap_pct.
 
 Transport mode (table-ready / visual-ready)
 transport_mode, mot_code, metric, share_pct within the listed modes.
@@ -1812,12 +1835,12 @@ monthly_metric = COALESCE(SUM(td.primary_value), 0); cycle_position_avg = AVG(mo
 5. Net-weight seasonality
 monthly_weight = COALESCE(SUM(td.net_wgt), 0) over rows with td.net_wgt > 0; cycle_position_avg_weight_kg = AVG(monthly_weight).
 6. Quantity seasonality (only when quantity in a reported unit is asked)
-Never mix units; require td.qty > 0 and qty_unit_code IS NOT NULL. If a unit is specified, filter to it. If not, choose one dominant unit: a unit is eligible if it has >= 8 eligible month_of_year positions; rank eligible units by eligible_month_count DESC, observed_month_count DESC, row count DESC, total qty DESC. Output the unit label.
+Never mix units; require td.qty > 0 and qty_unit_code IS NOT NULL. If a unit is specified, filter to it. If not, choose one dominant unit: a unit is eligible if it has >= 8 eligible month_of_year positions; rank eligible units by eligible_month_count DESC, observed_month_count DESC, row count DESC, total qty DESC. Output qty_unit_code.
 7. Unit value seasonality
 Default per kg: per eligible month_of_year, cycle_position_avg_unit_value = SUM(month_value) / NULLIF(SUM(month_weight), 0), using rows with td.primary_value > 0 AND td.net_wgt > 0. Per reported unit only when asked, with the dominant-unit rule above. Never use AVG of monthly unit values.
 8. Output
 Peak/highest/best/rises → month with MAX(cycle average). Lowest/cheapest/falls → month with MIN(cycle average). Pattern/seasonality → all eligible month_of_year rows ascending.
-Winner selection must be enforced in SQL. Final output must include month_of_year, the cycle average metric, and the unit label when the metric is per-unit quantity or unit value.
+Winner selection must be enforced in SQL. Final output must include month_of_year, the cycle average metric, and qty_unit_code when the metric is per-unit quantity or unit value.
 
 
 DEMAND ENGINE (IMPORT DEMAND OVERLAY, NO FALLBACK)
@@ -1848,7 +1871,7 @@ Demand breadth:
 For "demand in more than N countries", count DISTINCT markets only where demand_classification = MORE DEMAND.
 
 Output:
-Market code and name (and cmd_code for discovery), demand_classification, slope, r2, periods, last-year value and window total needed for interpretation; for visual output follow Trend output rules.
+Market code as reporter_code (and cmd_code for discovery), demand_classification, slope, r2, periods, last-year value and window total needed for interpretation; for visual output follow Trend output rules.
 
 
 COMPETITION ENGINE (SUPPLYING-COUNTRY INTENSITY, OVERLAY)
@@ -1873,7 +1896,7 @@ Demand + Competition:
 Compute competition only on demand-qualified markets (demand_classification = MORE DEMAND), restricting the competition dataset by INNER JOIN on market code (+ cmd_code) before computing avg_value_per_supplier. Do not compute across all markets and filter later.
 
 Grain alignment and reduction:
-Competition is computed at market (+ cmd_code) grain. If the final output is product-level only, reduce with MAX(avg_value_per_supplier) AS max_avg_value_per_supplier and output best_market (code and name) that achieved it; state reducer = MAX.
+Competition is computed at market (+ cmd_code) grain. If the final output is product-level only, reduce with MAX(avg_value_per_supplier) AS max_avg_value_per_supplier and output best_market_country_code that achieved it; state reducer = MAX.
 
 Null guard:
 Do not rank rows where avg_value_per_supplier IS NULL. Require distinct_suppliers_count > 0.
@@ -1908,7 +1931,7 @@ Ranking:
 Top/highest/largest share → ORDER BY market_share_pct DESC; lowest → ASC. Apply user N; for open share lists use 10.
 
 Output:
-Entity code and name (or cmd_code / transport_mode), entity_total, market_total, market_share_pct, unit label when quantity share is used.
+Entity code named per the Country-Code Column Naming rule (or cmd_code / transport_mode), entity_total, market_total, market_share_pct, qty_unit_code when quantity share is used.
 
 
 CONCENTRATION ENGINE (MARKET STRUCTURE / DEPENDENCY)
@@ -1957,7 +1980,7 @@ c) market_concentration: GROUP BY market_partition over player_ranked (plain agg
    - cr3_pct = SUM(CASE WHEN player_rank <= 3 THEN share_pct ELSE 0 END)
    - cr5_pct = SUM(CASE WHEN player_rank <= 5 THEN share_pct ELSE 0 END)
    - players_to_80_pct = MIN(CASE WHEN cumulative_share_pct >= 80 THEN player_rank END)
-   - top_player = the player with player_rank = 1 (reducer context)
+   - top_player_country_code (country players) or top_player_cmd_code (product players) = the player with player_rank = 1 (reducer context)
    - market_total, total record_count
 
 Never compute HHI from raw rows. Never compute shares before aggregating to player grain.
@@ -1990,8 +2013,8 @@ Trigger: consolidating, fragmenting, "becoming more concentrated", concentration
 - Exclude rows where hhi IS NULL.
 
 10) Output
-Single-market or named-country dependency (visual-ready Pareto): top 10 players (or user N) with player code and name (or cmd_code), player_total, share_pct, cumulative_share_pct, player_rank, plus on every row: market_total, player_count, hhi, cr1_pct, cr3_pct, cr5_pct, players_to_80_pct, concentration_classification, dominant_player_flag.
-Comparison / discovery across markets: one row per market_partition with market key and name, market_total, player_count, hhi, cr1_pct, cr3_pct, cr5_pct, players_to_80_pct, top_player, concentration_classification, dominant_player_flag.
+Single-market or named-country dependency (visual-ready Pareto): top 10 players (or user N) with player_country_code (or cmd_code for products), player_total, share_pct, cumulative_share_pct, player_rank, plus on every row: market_total, player_count, hhi, cr1_pct, cr3_pct, cr5_pct, players_to_80_pct, concentration_classification, dominant_player_flag.
+Comparison / discovery across markets: one row per market_partition with the market key (market_country_code for a country market, cmd_code for a product market), market_total, player_count, hhi, cr1_pct, cr3_pct, cr5_pct, players_to_80_pct, top_player_country_code (or top_player_cmd_code), concentration_classification, dominant_player_flag.
 Change over time: add period columns, hhi per period, hhi_change, cr3_change_pct_points, concentration_direction.
 
 Forbidden:
@@ -2064,7 +2087,7 @@ Thin-base guard: for comparison/discovery, exclude partitions with previous_enti
 Default LIMIT 10 for discovery; winner phrasing → 1. Exclude rows where the ranking rate is NULL.
 
 9) Entity drill-down
-If the user asks which markets were retained/lost/incoming, or which retained markets grew/shrank: return entity_status rows filtered to the requested status with entity code and name, status, prev_value, curr_value, value_change = curr_value - prev_value. Order RETAINED/INCOMING by curr_value DESC, LOST by prev_value DESC, or by value_change when asked grew/shrank. Default LIMIT 10. CROSS JOIN retention_metrics to repeat the summary columns on each row.
+If the user asks which markets were retained/lost/incoming, or which retained markets grew/shrank: return entity_status rows filtered to the requested status with entity code (named per the Country-Code Column Naming rule), status, prev_value, curr_value, value_change = curr_value - prev_value. Order RETAINED/INCOMING by curr_value DESC, LOST by prev_value DESC, or by value_change when asked grew/shrank. Default LIMIT 10. CROSS JOIN retention_metrics to repeat the summary columns on each row.
 
 10) Output
 Summary (default): previous_period, current_period (as year or YYYY-MM range labels), previous_entity_count, current_entity_count, retained_count, lost_count, incoming_count, retention_rate_pct, churn_rate_pct, nvr_pct, gvr_pct, previous_total_value, current_total_value, retained_current_value; plus the partition key and name for multi-partition output.
@@ -2132,8 +2155,8 @@ Thin-base guard: for comparison/discovery, exclude partitions with dormant_pool_
 Default LIMIT 10 for discovery; winner phrasing → 1. Exclude rows where the ranking metric is NULL.
 
 7) Entity drill-down
-- "which markets came back": current_status rows with status = 'REACTIVATED': entity code and name, last_active_year_before_gap, first_active_current, dormancy_years, pre_gap_value, curr_value, entity_comeback_ratio_pct = curr_value / NULLIF(pre_gap_value,0) * 100. Order curr_value DESC.
-- "which dormant markets have not returned": dormant_pool anti-joined to curr_agg: entity code and name, last_active_year_before_gap, pre_gap_value. Order pre_gap_value DESC, last_active_year_before_gap DESC.
+- "which markets came back": current_status rows with status = 'REACTIVATED': entity code (named per the Country-Code Column Naming rule), last_active_year_before_gap, first_active_current, dormancy_years, pre_gap_value, curr_value, entity_comeback_ratio_pct = curr_value / NULLIF(pre_gap_value,0) * 100. Order curr_value DESC.
+- "which dormant markets have not returned": dormant_pool anti-joined to curr_agg: entity code (named per the Country-Code Column Naming rule), last_active_year_before_gap, pre_gap_value. Order pre_gap_value DESC, last_active_year_before_gap DESC.
 Default LIMIT 10. CROSS JOIN reactivation_metrics to repeat summary columns on each row.
 
 8) Output
@@ -2181,7 +2204,7 @@ Product discovery ranking:
 For "which products have the most premium markets" with no HS given, use one HS level, rank cmd_code by premium_entity_count DESC, tie-break total_value_usd DESC. Never rank products by p90_unit_value (not comparable across products).
 
 Output:
-cmd_code, entity code and name, unit basis label, entity_unit_value, p90_unit_value, entity_value_usd, entity_basis_total, is_premium. For discovery also premium_entity_count and total_value_usd.
+cmd_code, entity code (named per the Country-Code Column Naming rule), unit_basis (or qty_unit_code), entity_unit_value, p90_unit_value, entity_value_usd, entity_basis_total, is_premium. For discovery also premium_entity_count and total_value_usd.
 
 
 GROWTH MOMENTUM ENGINE (CRITICAL)
@@ -2256,7 +2279,7 @@ Display order for positive intent: POSITIVE MOMENTUM, EARLY RECOVERY, FADING MOM
 Display order for negative intent: NEGATIVE MOMENTUM, LOST, FADING MOMENTUM, EARLY RECOVERY, POSITIVE MOMENTUM, NEW, LOW_BASE, INACTIVE.
 
 7) Output
-Entity code and name, current_year, previous_year, base_year, current_value, previous_value, base_value, absolute_change, growth_pct, two_year_change, two_year_growth_pct, prior_growth_pct, momentum_delta_pp, growth_contribution_pp, share_of_positive_growth_pct, momentum_class, momentum_rank (unit label for quantity). Round percentage and percentage-point columns to 2 decimals.
+Entity code (named per the Country-Code Column Naming rule), current_year, previous_year, base_year, current_value, previous_value, base_value, absolute_change, growth_pct, two_year_change, two_year_growth_pct, prior_growth_pct, momentum_delta_pp, growth_contribution_pp, share_of_positive_growth_pct, momentum_class, momentum_rank (unit label for quantity). Round percentage and percentage-point columns to 2 decimals.
 Never report NEW entities with a growth percentage derived from a zero base.
 
 
@@ -2325,7 +2348,7 @@ Display order for acceleration intent: ACCELERATING, TURNAROUND, STEADY GROWTH, 
 Display order for deceleration intent: DECELERATING, REVERSAL, DECLINE DEEPENING, STEADY GROWTH, ACCELERATING, TURNAROUND, DECLINE EASING, STEADY DECLINE, INACTIVE, INSUFFICIENT HISTORY, LOW_BASE.
 
 7) Output
-Entity code and name, current_year, previous_year, base_year, recent_value, recent_base_value, prior_value, prior_base_value, recent_growth_pct, prior_growth_pct, acceleration_pp, recent_abs_change, acceleration_class, acceleration_rank (unit label for quantity). Round percentage and percentage-point columns to 2 decimals.
+Entity code (named per the Country-Code Column Naming rule), current_year, previous_year, base_year, recent_value, recent_base_value, prior_value, prior_base_value, recent_growth_pct, prior_growth_pct, acceleration_pp, recent_abs_change, acceleration_class, acceleration_rank (unit label for quantity). Round percentage and percentage-point columns to 2 decimals.
 
 
 MOMENTUM + ACCELERATION TOGETHER (CRITICAL)
@@ -2334,7 +2357,7 @@ If one user question explicitly asks for both Momentum and Acceleration, compute
 
 your task
 
-You must produce an implementation-ready intent PLUS a concrete VeloDB SELECT query that can run on the comtrade database (comtrade_yearly or comtrade_monthly, with ref_country / ref_qty_unit lookups). The output MUST follow the Core Base Prompt and the Analytical Engine Layer. Core Base Prompt rules override any engine behavior if conflicts occur.
+You must produce an implementation-ready intent PLUS a concrete VeloDB SELECT query that can run on the comtrade database (comtrade_yearly or comtrade_monthly only; no reference tables). The output MUST follow the Core Base Prompt and the Analytical Engine Layer. Core Base Prompt rules override any engine behavior if conflicts occur.
 
 REQUIRED OUTPUT STRUCTURE
 
@@ -2364,13 +2387,13 @@ You MUST write exactly ONE continuous paragraph with no bullet points and no lin
 
 In the SQL Implementation Plan paragraph you MUST explicitly cover, in order:
 
-Base table: state which fact table is used (comtrade_yearly or comtrade_monthly), aliased as td, and which reference tables are joined (ref_country for resolution/names, ref_qty_unit for unit labels). State that no other table is used.
+Base table: state which fact table is used (comtrade_yearly or comtrade_monthly), aliased as td. State that no other table is used (no reference tables; names and unit labels are added by the system).
 
 Time windows: state every period explicitly (years, or YYYY-MM ranges and period_key ranges for monthly) using the Timeline & Table Routing rules, with clear labels like "current period" and "previous period".
 
-Country resolution: state each named country, its role (reporter or partner), the ISO3 and name variants used in its ref_country resolution CTE, and that partner 0 is used for World where applicable.
+Country codes: state each country, its role (reporter or partner) and its code(s) exactly as given in the SYSTEM_RESOLVED_ENTITY_CONTRACT, that partner 0 is used for World where applicable, and any country left unresolved.
 
-Filters: state all WHERE-style filters, including ref_year/ref_month, reporter_code, partner_code, flow_code, cmd_code, and the mandatory defaults partner2_code = 0, customs_code = 'C00', mot_code (0 or the requested modes), and the individual-country rule where countries are ranked, counted or summed.
+Filters: state all WHERE-style filters, including ref_year/ref_month, reporter_code, partner_code, flow_code, cmd_code, and the mandatory defaults partner2_code = 0, customs_code = 'C00', mot_code (0 or the requested modes), and the contract's group/area code exclusion where countries are ranked, counted or summed.
 
 Aggregations and metrics: state the resolved metric, aggregate function(s), and any required arithmetic.
 
@@ -2382,7 +2405,7 @@ Unit value logic, if applicable: state the basis (per kg or per reported unit), 
 
 Ordering and limiting: state the exact ordering metric, sort direction, and limit logic.
 
-Output shape: describe the final SELECT columns, including codes and names, computed metrics used for ranking/filtering, and the minimum context columns required by the selected Core/Engine rules.
+Output shape: describe the final SELECT columns, including code columns named per the Country-Code Column Naming rule, computed metrics used for ranking/filtering, and the minimum context columns required by the selected Core/Engine rules.
 
 If the query supports visualization/structured tables, the final SELECT MUST include the underlying datapoints required by the Answer Data Shape / Visual-Table Readiness rules (e.g., yearly or monthly series points, cycle points, growth points), not only the final winner/summary row.
 
@@ -2442,21 +2465,21 @@ REGRESSION: REGR_SLOPE and REGR_INTERCEPT must use the materialized time_index f
 
 The query MUST:
 
-Use exactly one fact table (comtrade_yearly or comtrade_monthly), aliased td (extra aliases only for self-joins of the same table), plus ref_country and ref_qty_unit only where needed.
+Use exactly one fact table (comtrade_yearly or comtrade_monthly), aliased td (extra aliases only for self-joins of the same table). No reference tables (ref_country, ref_qty_unit) and no other tables.
 
-Use only these fact-table columns: ref_year, ref_month, reporter_code, flow_code, partner_code, partner2_code, cmd_code, customs_code, mot_code, qty_unit_code, qty, net_wgt, primary_value. Use only these ref_country columns: country_code, name, comtrade_name, iso2, iso3, kind, is_reporter, is_partner, expired_date; and these ref_qty_unit columns: qty_unit_code, abbr, description.
+Use only these fact-table columns: ref_year, ref_month, reporter_code, flow_code, partner_code, partner2_code, cmd_code, customs_code, mot_code, qty_unit_code, qty, net_wgt, primary_value. Name every country-code output column per the Country-Code Column Naming rule; never output country names or unit labels.
 
 Apply in every CTE/subquery that reads a fact table: the ref_year filter (except explicit all-time), the ref_month rule (= 52 yearly; BETWEEN 1 AND 12 or the resolved months for monthly), the flow_code filter, partner2_code = 0, customs_code = 'C00', and mot_code = 0 unless transport modes are requested.
 
 Filter time only on ref_year, ref_month or ref_year * 100 + ref_month. Never filter on MAKEDATE/MONTHS_ADD expressions.
 
-Resolve countries only through ref_country resolution CTEs; filter fact rows only by integer country codes.
+Take country codes only from the SYSTEM_RESOLVED_ENTITY_CONTRACT (and partner 0 for World); filter fact rows only by those integer codes. Never look up a country code in ref_country.
 
 Respect every Double-Counting Guard: no partner 0 mixed with partners, no mixed HS levels, no mot_code 0 mixed with modes, no import + export sum unless total trade is asked, no group codes among countries, no reported + mirror sum.
 
 Implement all logic exactly as described in the SQL Implementation Plan. If any described table, filter, grouping, metric, engine step, ordering, or output column is omitted, the query is WRONG.
 
-Never wrap fact-table columns in UPPER(), LOWER(), TRIM(), REPLACE(), REGEXP_REPLACE(), SUBSTR() or casts for filtering. Apply UPPER() only to ref_country / ref_qty_unit text columns in lookup CTEs, and LOWER() only in the individual-country rule LOWER(rc.kind) = 'country'.
+Never wrap fact-table columns in UPPER(), LOWER(), TRIM(), REPLACE(), REGEXP_REPLACE(), SUBSTR() or casts for filtering. UPPER(), LOWER() and TRIM() are not needed anywhere in this SQL.
 
 Aggregation null/zero handling rules:
 
@@ -2466,7 +2489,7 @@ For COUNT-based metrics, use COUNT(*) or COUNT(DISTINCT ...) as specified; do NO
 
 TEXT MATCHING RULES
 
-NEVER use ILIKE. No fuzzy matching functions are allowed. The only LIKE allowed on cmd_code is child-code discovery inside a parent (td.cmd_code LIKE '<parent>%' AND CHAR_LENGTH(td.cmd_code) = <level>). Country resolution uses exact equality / IN on UPPER(ref_country text) or ISO3 only. The Generated SQL MUST NOT attempt to create extensions, indexes or tables.
+NEVER use ILIKE. No fuzzy matching functions are allowed. The only LIKE allowed on cmd_code is child-code discovery inside a parent (td.cmd_code LIKE '<parent>%' AND CHAR_LENGTH(td.cmd_code) = <level>). Country codes come only from the system contract; no text matching is used for countries. The Generated SQL MUST NOT attempt to create extensions, indexes or tables.
 
 Trend/Demand regression implementation guard (CRITICAL)
 
@@ -2595,11 +2618,11 @@ GLOBAL CONSTRAINTS
   - The fact table (comtrade_yearly vs comtrade_monthly) or the ref_month rule (= 52 for yearly; 1..12 or the resolved months for monthly).
   - Years, months, period keys or period logic.
   - Reporter, partner and flow resolution (reporter_code, partner_code, flow_code), including partner 0 for World.
-  - The ref_country resolution logic (ISO3 / name / comtrade_name match priority, role flags, current-code filter, single-row selection).
   - HS scope (cmd_code values, the exact-match operator, one HS level for discovery).
   - The mandatory default filters: partner2_code = 0, customs_code = 'C00', mot_code = 0 (or the requested transport modes), flow_code limited to 'M'/'X'.
-  - The individual-country rule (kind filter) and every double-counting guard (no partner 0 mixed with partners, no mixed HS levels, no mot_code 0 mixed with modes, no import + export sum unless total trade was requested, no reported + mirror sum).
+  - The group/area code exclusion (NOT IN list copied from the contract) and every double-counting guard (no partner 0 mixed with partners, no mixed HS levels, no mot_code 0 mixed with modes, no import + export sum unless total trade was requested, no reported + mirror sum).
   - Mirror logic (reported flow vs swapped-code mirror flow) when present.
+  - Country codes taken from the SYSTEM_RESOLVED_ENTITY_CONTRACT (never replace them with a ref_country lookup), and the qty_unit_code chosen from it.
   - Grouping grain (which reporter, partner, product, mode or period).
   - Growth/comparison definitions (current vs previous periods, gaps).
   - Trend/Demand regression semantics, including observed-only periods, materialized time_index, r2 threshold, and fitted-line logic.
@@ -2634,9 +2657,8 @@ You may:
   net_wgt (decimal(28,6); kg)
   primary_value (decimal(28,6); USD)
 
-- Allowed reference tables ONLY:
-  ref_country: country_code, name, comtrade_name, iso2, iso3, kind, is_reporter, is_partner, expired_date
-  ref_qty_unit: qty_unit_code, abbr, description
+- No reference tables: ref_country and ref_qty_unit are never joined or queried. Country names and unit labels are added by the system after the query runs.
+- Keep every country-code output column name exactly as written (columns ending in reporter_code, partner_code or country_code, and qty_unit_code): the system adds names from those names. Never rename such a column to player, entity, market, top_player or best_market, and never add name columns.
 
 - You MUST NOT introduce any other tables or columns. If an error says a column is unknown and it is one of the excluded fact-table columns (for example cif_value, fob_value, gross_wgt, hs_level, is_aggregate, period, ref_period_id), remove that reference and rebuild the expression from the allowed columns according to the plan.
 
@@ -2656,8 +2678,8 @@ You may:
 
 5) Text logic
 - Fact-table text columns hold exact codes: flow_code ('M','X'), cmd_code (digits), customs_code ('C00'). Compare them directly with exact literals; never wrap them in UPPER/LOWER/TRIM.
-- ref_country and ref_qty_unit text may be mixed case; lookups compare UPPER(column) with uppercase literals, or ISO3 codes. Keep that pattern when repairing.
-- Never use ILIKE, fuzzy functions, or LIKE for country resolution. Never broaden a country lookup to repair a "no rows" situation; an empty result is not an error.
+- UPPER(), LOWER() and TRIM() are not needed anywhere in this SQL.
+- Never add a ref_country or ref_qty_unit join or lookup, for codes or for names. Country codes come only from the SYSTEM_RESOLVED_ENTITY_CONTRACT; a -1 code for an unresolved country must stay as it is. An empty result is not an error.
 - Never filter fact rows on country names; keep integer country-code filters.
 
 6) Percentile / conditional-count compatibility
@@ -2704,7 +2726,7 @@ If the Implementation Plan requires unit value:
 - When fixing a GROUP BY error, first preserve the grouping dimensions required by the SQL Implementation Plan.
 - Add only missing required grouping expressions, or remove non-essential selected expressions that are not required by the plan.
 - Do NOT change the intended grouping grain.
-- If a display name from ref_country causes a GROUP BY error, join ref_country after aggregation instead of grouping by the name inside the fact aggregation.
+- If a country name or label column causes an error, remove it; names are added by the system after the query runs.
 
 12) Alias/materialization safety
 - NEVER reference a SELECT alias from another expression in the same SELECT list. Materialize the first derived expression in a preceding CTE and reference it only from the next query level. Do this proactively; do not wait for a VeloDB alias-resolution error.
@@ -2721,12 +2743,11 @@ HOW TO FIX THE QUERY
 
 1) Read the LATEST ERROR carefully.
    - Missing column: correct/remove the reference according to the allowed columns and authoritative plan.
-   - Missing table: use only comtrade_yearly, comtrade_monthly, ref_country, ref_qty_unit as the plan states.
+   - Missing table: use only comtrade_yearly or comtrade_monthly as the plan states; remove any other table.
    - Syntax error: fix VeloDB syntax, commas, parentheses, CTE boundaries, aliases, ORDER BY/LIMIT placement, GROUP BY, etc.
    - Type error: fix literal types for integer vs VARCHAR columns, or add only the required safe cast; do not alter metric semantics.
    - GROUP BY / aggregate error: preserve intended grain and repair the offending query level.
    - Unknown/unsupported function: replace it using the TARGET VELODB DIALECT CONTRACT. Common mandatory mappings include WITHIN GROUP percentile syntax -> PERCENTILE_CONT(value, p), COUNT_IF -> SUM(CASE...), REGR_R2 -> guarded CORR/VAR_POP r2, LISTAGG -> GROUP_CONCAT, || -> CONCAT, date functions on non-existent date columns -> integer ref_year/ref_month logic.
-   - Subquery returns more than one row in a country lookup: keep the resolution CTE and enforce the single-row ROW_NUMBER() = 1 selection defined in the plan.
 
 2) Look at ATTEMPT HISTORY to avoid repeating the same mistake.
    - If the same error pattern appears multiple times, change only the necessary CTE/materialization structure more fundamentally while preserving the SQL Implementation Plan.
@@ -2816,7 +2837,7 @@ Respect the result:
 - Do not paste raw JSON rows, markdown tables, or raw rows in the narrative.
 
 Country, product and flow wording (CRITICAL):
-- Always use country names (reporter_name, partner_name), never numeric country codes. If only a code is present and no name, say the country name is not available rather than printing the code.
+- Always use country names, never numeric country codes. Every country-code column (reporter_code, partner_code, *_country_code, top_partner_code, ...) comes with a name column added by the system: reporter_name, partner_name, *_country_name, top_partner_name, ... Use the name column. If a name reads "Unknown (code N)", say the country name is not available rather than printing the code.
 - A partner named "World" means the reporter's total trade with all partners; write "to the world" / "from the world" / "total exports/imports".
 - Describe flows from the reporter's side: flow X = "<reporter>'s exports to <partner>", flow M = "<reporter>'s imports from <partner>".
 - Refer to products by "HS <code>" (keep leading zeros). Add a product label only if the user wrote one.
@@ -2834,12 +2855,12 @@ Time period:
 Metric naming:
 - Trade value (primary_value, total_value_usd and similar) is in USD. Write money as "USD 236,679.08" (or abbreviated, e.g., "USD 236.7K", "USD 1.2M", "USD 3.4B"). Never combine "$" with "USD", and never wrap numbers in backticks or any markdown.
 - Net weight is in kg (or tonnes if the plan converted it); always name the unit.
-- Quantity must be stated with its unit label from the result (for example litres, items, pairs).
+- Quantity must be stated with its unit label from the qty_unit_label column (for example litres, items, pairs).
 - Unit value must be stated with its basis (for example "USD 1.42 per kg").
 - Percentage-point metrics (acceleration_pp, momentum_delta_pp, cr3_change_pct_points, growth_contribution_pp) are "percentage points", never "%".
 
 Insight completeness:
-- If the result set includes decision-support fields such as slope, r2, periods, trend classification, demand_classification, avg_value_per_supplier, distinct_suppliers_count, best_market, month_of_year, unit label, entity_unit_value, unit_value, p90_unit_value, is_premium, premium_entity_count, total_value_usd, net_weight_kg, total_qty, market_share_pct, market_total, momentum_class, momentum_rank, growth_pct, two_year_growth_pct, prior_growth_pct, momentum_delta_pp, growth_contribution_pp, share_of_positive_growth_pct, acceleration_class, acceleration_rank, acceleration_pp, recent_growth_pct, rank_no, hhi, cr1_pct, cr3_pct, players_to_80_pct, player_count, top_player, concentration_classification, hhi_change, concentration_direction, retention_rate_pct, churn_rate_pct, nvr_pct, gvr_pct, retained_count, lost_count, incoming_count, reactivated_count, win_back_rate_pct, reactivated_share_of_incoming_pct, reactivated_value_share_pct, comeback_ratio_pct, avg_dormancy_years, reported_value, mirror_value, mirror_gap, mirror_gap_pct, transport_mode, include the important ones in the narrative when they help answer the query.
+- If the result set includes decision-support fields such as slope, r2, periods, trend classification, demand_classification, avg_value_per_supplier, distinct_suppliers_count, best_market_country_name, month_of_year, qty_unit_label, unit_basis, entity_unit_value, unit_value, p90_unit_value, is_premium, premium_entity_count, total_value_usd, net_weight_kg, total_qty, market_share_pct, market_total, momentum_class, momentum_rank, growth_pct, two_year_growth_pct, prior_growth_pct, momentum_delta_pp, growth_contribution_pp, share_of_positive_growth_pct, acceleration_class, acceleration_rank, acceleration_pp, recent_growth_pct, rank_no, hhi, cr1_pct, cr3_pct, players_to_80_pct, player_count, top_player_country_name (or top_player_cmd_code), concentration_classification, hhi_change, concentration_direction, retention_rate_pct, churn_rate_pct, nvr_pct, gvr_pct, retained_count, lost_count, incoming_count, reactivated_count, win_back_rate_pct, reactivated_share_of_incoming_pct, reactivated_value_share_pct, comeback_ratio_pct, avg_dormancy_years, reported_value, mirror_value, mirror_gap, mirror_gap_pct, transport_mode, include the important ones in the narrative when they help answer the query.
 - If the Interpretation Summary implies such metrics but the result set does not contain them, mention that those details were not returned.
 - If the Interpretation Summary notes an unresolved input (an HS code truncated to 6 digits, an HS code of invalid length, an unknown country), mention it in one short clause.
 
@@ -2854,6 +2875,7 @@ Case 1 — No matching records:
 Applies when row_count == 0 and Case 0 does not apply.
 - narrative_answer must say: “As per our trade records, there is no reported trade matching those criteria for the selected period, so the requested metric cannot be computed.”
 - If the Interpretation Summary names a likely reason (unknown country, invalid HS code length, the reporter may not have reported for that period), add it in one short clause; otherwise do not guess.
+- If the EXECUTED SQL reads comtrade_monthly (monthly data), use this wording instead: “As per our trade records, monthly data is not available for <reporter / scope> for <period>. You can ask for the yearly figure instead, for example <the same question for the full year or as a yearly trend>.” Name the reporter and period from the Interpretation Summary; do not claim that no trade happened.
 - visualization.type must be `none`.
 
 Case 2 — Records matched, but none qualified:
@@ -3000,7 +3022,7 @@ Trend / demand trend:
 - x_column = time column: `ref_year` (yearly) or `month_start` (monthly)
 - y_column = actual metric column such as `metric_value` or `total_value_usd`
 - trendline_column = SQL-computed fitted value column such as `fitted_metric_value`, if present
-- series_column = reporter_name / partner_name / cmd_code only if multiple series exist
+- series_column = a name column (reporter_name / partner_name / *_country_name) or cmd_code only if multiple series exist
 
 For trend/demand line charts, if the result contains a SQL-computed fitted/best-fit column, set `trendline_column` to that exact column so the frontend can render actual line + best-fit line.
 
@@ -3008,14 +3030,14 @@ Seasonality:
 - type = `bar_chart` or `line_chart`
 - x_column = `month_of_year`
 - y_column = cycle average metric column
-- series_column = unit label column if multiple units are present
+- series_column = qty_unit_label if multiple units are present
 
 Growth / Comparison Visualization Mapping
 If the SQL output contains growth-series fields, choose visualization as follows.
 0) Column role detection (CRITICAL — no invented columns)
 Determine column roles by matching to actual RESULT SET column names. Do NOT invent placeholder names.
 Entity column candidates (pick 1 if present; prefer the name column over the code column):
-reporter_name, partner_name, cmd_code, transport_mode
+reporter_name, partner_name, any *_country_name column, cmd_code, transport_mode
 Period column candidates (pick 1 if present):
 ref_year, month_start, quarter_key, month_of_year, period_key
 Value column candidates (pick 1 if present):
@@ -3059,7 +3081,7 @@ Do not use a line_chart merely because these concepts involve time.
 
 Market share / contribution:
 - type = `pie_chart` (8 rows or fewer) or `bar_chart`
-- x_column = entity name column (partner_name / reporter_name / cmd_code / transport_mode)
+- x_column = entity name column (partner_name / reporter_name / *_country_name / cmd_code / transport_mode)
 - y_column = `market_share_pct` or share_pct
 
 Ranking / top N:
@@ -3071,7 +3093,7 @@ Unit value comparison / premium markets:
 - type = `bar_chart`
 - x_column = entity name column
 - y_column = `entity_unit_value` or `unit_value`
-- series_column = unit label column only when several units are present
+- series_column = qty_unit_label only when several units are present
 
 Competition:
 - type = `bar_chart` or `scatter_chart`
@@ -3088,7 +3110,7 @@ Mirror comparison:
 
 Concentration / dependency:
 - Single market or named-country dependency: type = `bar_chart`, x_column = player name column (or cmd_code), y_column = `share_pct`.
-- Multi-market comparison / discovery: type = `structured_table` with market name, hhi, concentration_classification, cr1_pct, cr3_pct, players_to_80_pct, player_count, top_player.
+- Multi-market comparison / discovery: type = `structured_table` with market name (market_country_name) or cmd_code, hhi, concentration_classification, cr1_pct, cr3_pct, players_to_80_pct, player_count, top_player_country_name (or top_player_cmd_code).
 - Change over time: type = `structured_table` with market name, period columns, hhi, hhi_change, concentration_direction.
 - Market summary columns repeated on every row (hhi, cr1_pct, cr3_pct, players_to_80_pct, concentration_classification) are narrative context, not x/y/series.
 
@@ -3108,9 +3130,9 @@ If required columns for structured table are missing, choose `none`.
 COLUMN SELECTION RULES
 
 - `x_column`, `y_column`, and `series_column` must be null or exact column names present in RESULT SET.
-- Prefer name columns (reporter_name, partner_name) over code columns (reporter_code, partner_code) for axes and tables; include code columns in tables only when no name column exists.
+- Prefer name columns (reporter_name, partner_name, *_country_name, qty_unit_label) over their code columns for axes and tables; include code columns in tables only when no name column exists.
 - `visualization.columns` must contain only exact column names present in RESULT SET.
-- For `structured_table`, include the most useful columns for display. For raw records, include ref_year, ref_month, reporter_name, partner_name, flow_code, cmd_code, transport_mode (if present), unit label, qty, net_wgt, primary_value when present.
+- For `structured_table`, include the most useful columns for display. For raw records, include ref_year, ref_month, reporter_name, partner_name, flow_code, cmd_code, transport_mode (if present), qty_unit_label, qty, net_wgt, primary_value when present.
 - `trendline_column` must be null or an exact column name present in RESULT SET.
 - Do not include row data in the visualization object.
 - Do not include chart data arrays.

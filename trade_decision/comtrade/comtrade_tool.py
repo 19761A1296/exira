@@ -25,13 +25,27 @@ Two ways in
        pending clarification? ── yes → original query + "Clarification answer: ..."
          │
          ▼
+       pending country pick? ── yes → user's reply → cache name → saved in country_picks
+         │                                 → PRE-CHECK again (below)
+         ▼
        Normalize → Trade Agent ── ANSWER_DIRECT      → answer
                                ├─ ASK_CLARIFICATION  → save pending, return clarification
-                               └─ CONFIRM_QUERY      → AWAITING_CONFIRMATION
-                                                       (the app auto-proceeds, like text2sql)
+                               └─ CONFIRM_QUERY
+                                    ▼
+                                  PRE-CHECK (comtrade_ref.py): reference cache file (monthly)
+                                    → entity extract (LLM) → country codes (+ this session's
+                                    country_picks) → unit check S8 → entity contract
+                                    ├─ a country not in the table → "Did you mean: A; B; C?"
+                                    │    (clarification, data.options = the names)
+                                    └─ all resolved → AWAITING_CONFIRMATION
+                                                      (the app auto-proceeds, like text2sql)
        confirm("proceed")
          ▼
-       Prompt A → VeloDB comtrade → Prompt B fixes (retries) → Prompt C (answer + chart)
+       saved entity contract (no second pre-check)
+         ▼
+       Prompt A (codes-only SQL) → VeloDB comtrade → Prompt B fixes (retries)
+         → NAME ENRICH (comtrade_ref.enrich_rows: codes → names from the cache)
+         → Prompt C (answer + chart)
          ▼
        Followup Agent → save history → messages
 
@@ -45,8 +59,9 @@ Two ways in
     out = run("Top 10 importers of HS 0901 in 2025")
     # {"stage", "narrative", "visualization", "sql", "rows", "cols", "error", ...}
 
-   Normalize → Prompt A → VeloDB → Prompt B fixes → Prompt C. No agent, no follow-ups,
-   no session.
+   Normalize → PRE-CHECK → Prompt A → VeloDB → Prompt B fixes → Prompt C. No agent,
+   no follow-ups, no session. A country not in the table cannot be asked about here: it is
+   listed as Unresolved in the contract and Prompt A returns no rows for it.
 
 HS codes
     - Resolved by the HS layer above the routes (hs_layer/). The caller passes the
@@ -68,6 +83,8 @@ CLI (from the project root):
     COMTRADE_VELODB_DATABASE      default "comtrade"
     COMTRADE_VELODB_HOST/PORT/USER/PASSWORD   default: the shared VELODB_* values
     COMTRADE_MODEL                default: GEMINI_MODEL
+    COMTRADE_ENTITY_MODEL         pre-check entity extract; default: COMTRADE_MODEL
+    COMTRADE_REF_REFRESH_DAYS     reference cache file age before reload, default 30
     COMTRADE_<NAME>_MAX_TOKENS    default: the shared <NAME>_MAX_TOKENS, then a built-in value
     COMTRADE_MAX_SQL_FIX_ATTEMPTS default: MAX_SQL_FIX_ATTEMPTS, then 3
     DEBUG_COMTRADE                default: DEBUG_TRADE
@@ -89,6 +106,7 @@ import requests
 from dotenv import load_dotenv
 
 from trade_decision.session_store import STORE as SESSION_STORE, SessionBusy
+from trade_decision.comtrade import comtrade_ref
 from trade_decision.comtrade.comtrade_prompts.comtrade_prompts_all import (
     FOLLOWUP_AGENT_PROMPT_TEMPLATE,
     NORMALIZE_PROMPT_TEMPLATE,
@@ -372,11 +390,15 @@ def new_comtrade_state() -> Dict[str, Any]:
         "last_trace": None,
         "last_followups_sets": [],
         "active_hs_contract": "",
+        "country_picks": {},          # norm(user wording) → ref_country name the user picked
+        "pending_country": None,      # open "did you mean" question (see _country_gate)
+        "pending_entity": None,       # {"contract", "trace"} saved at confirm time
     }
 
 
 def strip_hs_contract(text: str) -> str:
-    return (text or "").split(f"\n\n{HS_CONTRACT_HEADER}", 1)[0].rstrip()
+    """Question text without any appended SYSTEM_RESOLVED_* contract (HS or entity)."""
+    return (text or "").split("\n\nSYSTEM_RESOLVED_", 1)[0].rstrip()
 
 
 def with_hs_contract(query: str, contract: str) -> str:
@@ -479,19 +501,21 @@ def clear_pending(sec: Dict[str, Any]):
     sec["pending_query_text"] = None
     sec["pending_clarification"] = None
     sec["pending_clarification_query"] = None
+    sec["pending_country"] = None
+    sec["pending_entity"] = None
 
 
 # =========================================================
 # LLM
 # =========================================================
-def call_llm(prompt: str, max_tokens: int, temperature: float = 0.0) -> str:
+def call_llm(prompt: str, max_tokens: int, temperature: float = 0.0, model: Optional[str] = None) -> str:
     if not OPENROUTER_API_KEY:
         raise RuntimeError("OPENROUTER_API_KEY is not set")
     resp = requests.post(
         OPENROUTER_URL,
         headers={"Authorization": f"Bearer {OPENROUTER_API_KEY}", "Content-Type": "application/json"},
         json={
-            "model": MODEL,
+            "model": model or MODEL,
             "temperature": temperature,
             "max_tokens": max_tokens,
             "top_p": 0.95,
@@ -861,7 +885,8 @@ def _pipeline_result(stage: str, **kw) -> Dict[str, Any]:
 def _narrate(final_query_text: str, a_parts: Dict[str, str], sql: str,
              rows: List[Dict[str, Any]], cols: List[str]) -> Tuple[str, Dict[str, Any], str]:
     """Prompt C → (narrative, visualization, raw)."""
-    c_raw = call_llm(build_prompt_c(final_query_text, a_parts.get("interpretation_summary", ""),
+    # Prompt C narrates for the user: give it the question without the internal contracts.
+    c_raw = call_llm(build_prompt_c(strip_hs_contract(final_query_text), a_parts.get("interpretation_summary", ""),
                                     a_parts.get("sql_plan", ""), sql, rows, cols),
                      max_tokens=PROMPT_C_MAX_TOKENS).strip()
     try:
@@ -879,8 +904,28 @@ def _narrate(final_query_text: str, a_parts: Dict[str, str], sql: str,
     return narrative, visualization, c_raw
 
 
-def execute_prompt_pipeline(final_query_text: str) -> Dict[str, Any]:
-    """Run one executable query. Never raises; check result['stage'] == 'success'."""
+def with_entity_contract(query: str, contract: str) -> str:
+    """Query + entity contract, placed after any HS contract already on the query."""
+    return f"{query.rstrip()}\n\n{contract}" if contract else query
+
+
+def execute_prompt_pipeline(final_query_text: str,
+                            pre_checked: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """PRE-CHECK → Prompt A → VeloDB (+ Prompt B fixes) → Prompt C.
+    pre_checked = {"contract", "trace"} already made before confirmation (stateful route);
+    without it the pre-check runs here (stateless route).
+    Never raises; check result['stage'] == 'success'. result['pre_check'] = pre-check trace."""
+    if pre_checked:
+        contract, pre_trace = pre_checked.get("contract") or "", pre_checked.get("trace") or {}
+    else:
+        contract, pre_trace = comtrade_ref.precheck(final_query_text, run_sql, call_llm)
+    dbg("PRE-CHECK", {k: v for k, v in pre_trace.items() if k not in ("extracted",)})
+    result = _execute_query(with_entity_contract(final_query_text, contract))
+    result["pre_check"] = pre_trace
+    return result
+
+
+def _execute_query(final_query_text: str) -> Dict[str, Any]:
     a_raw = ""
     a_parts = {"interpretation_summary": "", "sql_plan": "", "sql": "", "raw": ""}
     sql_to_run = ""
@@ -899,6 +944,7 @@ def execute_prompt_pipeline(final_query_text: str) -> Dict[str, Any]:
             ok, rows, cols, err = run_sql(sql_to_run)
             if ok:
                 rows = convert_decimals(rows)
+                rows, cols = comtrade_ref.enrich_rows(rows, cols, run_sql)   # codes → names, before Prompt C
                 dbg("ROW COUNT", f"{len(rows)} rows, cols = {cols}")
                 narrative, visualization, c_raw = _narrate(final_query_text, a_parts, sql_to_run, rows, cols)
                 dbg("ANSWER", narrative)
@@ -1032,6 +1078,74 @@ def reset(sid: str) -> None:
     _locked(sid, apply)
 
 
+# =========================================================
+# COUNTRY GATE (before Proceed)
+# =========================================================
+COUNTRY_REPLY_MAX_WORDS = 5     # a longer unmatched reply is treated as a new question
+
+
+def _country_gate(sid: str, sec: Dict[str, Any], query_text: str, shown_query: str,
+                  messages: List[Dict[str, Any]], tail: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Run the pre-check once, before Proceed. A country that is not in ref_country (and not
+    picked earlier in this session) → ask "did you mean"; otherwise save the contract and
+    wait for confirmation. tail = message appended after the confirm card (follow-ups)."""
+    contract, trace = comtrade_ref.precheck(query_text, run_sql, call_llm, user_picks=sec.get("country_picks"))
+    dbg("PRE-CHECK (gate)", {k: v for k, v in trace.items() if k not in ("extracted",)})
+    unresolved = trace.get("unresolved") or []
+    if unresolved:
+        item = unresolved[0]
+        sec["pending_country"] = {"query": query_text, "shown_query": shown_query, **item}
+        sec["pending_entity"] = None
+        sec["pending_clarification"] = None
+        sec["state"] = STATE_AWAITING_CLARIFICATION
+        question = comtrade_ref.country_question(item)
+        messages.append(msg_clarification(question, data={"options": item.get("candidates") or [],
+                                                          "kind": "country_pick"}))
+        append_turn(sec, "assistant", f"Clarification: {question}")
+        return _response(sid, sec, messages)
+
+    sec["pending_country"] = None
+    sec["pending_entity"] = {"contract": contract, "trace": trace}
+    sec["pending_query_text"] = query_text
+    sec["state"] = STATE_AWAITING_CONFIRMATION
+    messages.append(msg_confirm(shown_query))
+    if tail:
+        messages.append(tail)
+    return _response(sid, sec, messages)
+
+
+def _country_reply(sid: str, sec: Dict[str, Any], reply: str) -> Optional[Dict[str, Any]]:
+    """Answer to an open country question. Returns the next response, or None when the reply
+    is a new question (the pending pick is dropped and the normal flow continues)."""
+    pending = sec["pending_country"]
+    data, _ = comtrade_ref.load_reference(run_sql)
+    index = comtrade_ref.country_index(data) if data else {}
+    pick = comtrade_ref.resolve_pick(reply, pending.get("candidates") or [], index)
+
+    if pick:
+        append_turn(sec, "user", reply)
+        sec.setdefault("country_picks", {})[comtrade_ref.norm_name(pending["as_written"])] = pick
+        sec["pending_country"] = None
+        note = f"Got it: {pending['as_written']} = {pick}."
+        append_turn(sec, "assistant", note)
+        return _country_gate(sid, sec, pending["query"], pending["shown_query"], [msg_answer(note)])
+
+    if len(reply.split()) <= COUNTRY_REPLY_MAX_WORDS:
+        append_turn(sec, "user", reply)
+        retry = {**pending,
+                 "candidates": comtrade_ref.suggest_countries(reply, index) or pending.get("candidates") or []}
+        sec["pending_country"] = retry
+        question = comtrade_ref.country_question({"as_written": pending["as_written"],
+                                                  "candidates": retry["candidates"]})
+        append_turn(sec, "assistant", f"Clarification: {question}")
+        return _response(sid, sec, [msg_clarification(question, data={"options": retry["candidates"],
+                                                                         "kind": "country_pick"})])
+
+    sec["pending_country"] = None
+    sec["state"] = STATE_IDLE
+    return None
+
+
 def _chat_impl(sid: str, session: Dict[str, Any], sec: Dict[str, Any],
                message: str, source: Optional[str], hs_contract: Optional[str] = None) -> Dict[str, Any]:
     raw_message = strip_hs_contract(message)
@@ -1047,9 +1161,14 @@ def _chat_impl(sid: str, session: Dict[str, Any], sec: Dict[str, Any],
     if source == "followup":
         append_turn(sec, "user", raw_message)
         clear_pending(sec)
-        sec["pending_query_text"] = with_hs_contract(raw_message, contract)
-        sec["state"] = STATE_AWAITING_CONFIRMATION
-        return _response(sid, sec, [msg_confirm(raw_message)])
+        return _country_gate(sid, sec, with_hs_contract(raw_message, contract), raw_message, [])
+
+    # An open "did you mean <country>" question: a pick resumes the query; anything else
+    # that is clearly a new question drops the pick and continues below.
+    if sec["state"] == STATE_AWAITING_CLARIFICATION and sec.get("pending_country"):
+        handled = _country_reply(sid, sec, raw_message)
+        if handled is not None:
+            return handled
 
     current_explicit_hs = extract_explicit_hs_codes(raw_message)
     normalized = normalize_user_message(raw_message)
@@ -1128,11 +1247,8 @@ def _chat_impl(sid: str, session: Dict[str, Any], sec: Dict[str, Any],
             return _response(sid, sec, messages)
         sec["pending_clarification"] = None
         sec["pending_clarification_query"] = None
-        sec["pending_query_text"] = with_hs_contract(final_query_text, contract)
-        sec["state"] = STATE_AWAITING_CONFIRMATION
-        messages.append(msg_confirm(final_query_text))
-        messages.append(msg_followup(followups, title="Next best questions:"))
-        return _response(sid, sec, messages)
+        return _country_gate(sid, sec, with_hs_contract(final_query_text, contract), final_query_text,
+                             messages, msg_followup(followups, title="Next best questions:"))
 
     sec["state"] = STATE_READY
     store_general_trade_qa_history(sec, normalized, assistant_text)
@@ -1148,6 +1264,7 @@ def _confirm_impl(sid: str, session: Dict[str, Any], sec: Dict[str, Any], decisi
 
     final_query_text = str(sec.get("pending_query_text") or "").strip()
     shown_query = strip_hs_contract(final_query_text)
+    pre_checked = sec.get("pending_entity")
     clear_pending(sec)
 
     if decision == "cancel" or not final_query_text:
@@ -1158,7 +1275,7 @@ def _confirm_impl(sid: str, session: Dict[str, Any], sec: Dict[str, Any], decisi
         store_followups(sec, followups)
         return _response(sid, sec, [msg_answer(assistant_text), msg_followup(followups)])
 
-    result = execute_prompt_pipeline(final_query_text)
+    result = execute_prompt_pipeline(final_query_text, pre_checked=pre_checked)
     trace = {
         "route": "COMTRADE",
         "prompt_a_parts": result.get("prompt_a_parts") or {},
@@ -1170,6 +1287,7 @@ def _confirm_impl(sid: str, session: Dict[str, Any], sec: Dict[str, Any], decisi
         "visualization": result.get("visualization") or default_visualization(result.get("rows") or [],
                                                                                result.get("cols") or []),
         "meta": {"stage": result.get("stage"), "source": "comtrade"},
+        "pre_check": result.get("pre_check"),
     }
     if result.get("error"):
         trace["error"] = result["error"]
