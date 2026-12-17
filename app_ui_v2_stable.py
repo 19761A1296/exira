@@ -4666,6 +4666,14 @@ def render_node_details(trace: dict):
 
                     st.code(node["sql"], language="sql")
 
+                executed = node.get("executed_sql") or ""
+
+                if executed and executed.strip() != (node.get("sql") or "").strip():
+
+                    st.markdown("**VeloDB optimized + deduped SQL (executed)**")
+
+                    st.code(executed, language="sql")
+
 
 
                 rows = node.get("rows") or []
@@ -5044,9 +5052,16 @@ def render_trace(trace: dict):
 
         with tabs[1]:
             if trace.get("sql"):
+                st.markdown('<div class="exira-debug-heading">SQL from Prompt A</div>', unsafe_allow_html=True)
                 _debug_html(trace["sql"])
             else:
                 st.caption("No SQL attached to this response.")
+
+            # What VeloDB actually ran: optimizer + coverage dedupe (one copy per shipment).
+            executed = trace.get("executed_sql") or ""
+            if executed and executed.strip() != (trace.get("sql") or "").strip():
+                st.markdown('<div class="exira-debug-heading">VeloDB optimized + deduped SQL (executed)</div>', unsafe_allow_html=True)
+                _debug_html(executed)
 
         with tabs[2]:
             if rows:

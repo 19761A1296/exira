@@ -234,7 +234,7 @@ from trade_decision.session_store import STORE as SESSION_STORE, SessionBusy
 from hs_layer import hs_resolver
 from trade_decision.text2sql.velodb_sql_optimizer import optimize_velodb_sql
 from trade_decision.text2sql.null_coverage import run_null_coverage
-from trade_decision.text2sql.country_coverage import run_country_coverage
+from trade_decision.text2sql.coverage.coverage_dedupe import dedupe_sql, run_country_coverage
 
 # =========================================================
 # REQUEST MODELS
@@ -2063,9 +2063,11 @@ def execute_prompt_pipeline(final_query_text: str) -> Dict[str, Any]:
         for attempt_idx in range(1, MAX_SQL_FIX_ATTEMPTS + 1):
             # Only the DB receives the optimized SQL. sql_to_run stays the original
             # for the UI, Prompt B repairs and Prompt C narration.
-            executed_sql = optimize_velodb_sql(sql_to_run)
+            # It also gets the coverage dedupe: one copy per shipment, importer first
+            # (see text2sql/coverage/coverage_dedupe.py).
+            executed_sql = dedupe_sql(optimize_velodb_sql(sql_to_run))
             if executed_sql != sql_to_run:
-                dbg("VELODB OPTIMIZED SQL (EXECUTED)", executed_sql)
+                dbg("VELODB OPTIMIZED + DEDUPED SQL (EXECUTED)", executed_sql)
             ok, rows, cols, err = run_sql(executed_sql)
             if ok:
                 rows = convert_decimals(rows)
@@ -2102,10 +2104,10 @@ def execute_prompt_pipeline(final_query_text: str) -> Dict[str, Any]:
                 null_cov = run_null_coverage(sql_to_run)
                 dbg("NULL COVERAGE SQL", null_cov.get("sql") or f"skipped: {null_cov.get('skipped_reason')}")
                 dbg("NULL COVERAGE NOTE", null_cov.get("note") or "-")
-                # Country coverage (text2sql only): countries in the question / SQL and
-                # in the first rows / narrative, looked up in public.country_coverage.
-                country_cov = run_country_coverage(sql_to_run, final_query_text, rows, cols, narrative)
-                dbg("COUNTRY COVERAGE", {"query": country_cov.get("countries_query"), "answer": country_cov.get("countries_answer"), "skipped": country_cov.get("skipped_reason")})
+                # Country coverage: countries filtered in the SQL, checked month by month
+                # against text2sql/coverage/country_monthly_coverage.json.
+                country_cov = run_country_coverage(sql_to_run)
+                dbg("COUNTRY COVERAGE", {k: v for k, v in country_cov.items() if k != "note"})
                 dbg("COUNTRY COVERAGE NOTE", country_cov.get("note") or "-")
                 dbg("FINAL JSON", {"narrative": narrative, "visualization": visualization})
                 dbg("ANSWER", narrative)
@@ -2118,6 +2120,8 @@ def execute_prompt_pipeline(final_query_text: str) -> Dict[str, Any]:
                     "country_coverage_note": country_cov.get("note") or "",
                     "visualization": visualization,
                     "sql": sql_to_run,
+                    # What VeloDB actually ran: optimizer + coverage dedupe applied.
+                    "executed_sql": executed_sql,
                     "rows": rows,
                     "cols": cols,
                     "prompt_a_raw": a_raw,
@@ -2140,6 +2144,7 @@ def execute_prompt_pipeline(final_query_text: str) -> Dict[str, Any]:
                         "narrative": "The trade-data service is temporarily unavailable, so this analysis could not be completed from trade records.",
                         "visualization": default_visualization([], []),
                         "sql": sql_to_run,
+                        "executed_sql": executed_sql,
                         "rows": [],
                         "cols": [],
                         "prompt_a_raw": a_raw,
@@ -2167,6 +2172,7 @@ def execute_prompt_pipeline(final_query_text: str) -> Dict[str, Any]:
                     "narrative": "SQL execution failed.",
                     "visualization": default_visualization([], []),
                     "sql": sql_to_run,
+                    "executed_sql": executed_sql,
                     "rows": [],
                     "cols": [],
                     "prompt_a_raw": a_raw,
@@ -2811,6 +2817,7 @@ def _confirm_impl(session_id: str, session: Dict[str, Any], decision: str):
         "prompt_a_raw": result.get("prompt_a_raw", "") or "",
         "prompt_c_raw": result.get("prompt_c_raw", "") or "",
         "sql": result.get("sql", "") or "",
+        "executed_sql": result.get("executed_sql", "") or "",
         "rows_preview": (result.get("rows") or [])[:RESULT_ROWS_TRACE_LIMIT],
         "rows": (result.get("rows") or [])[:RESULT_ROWS_TRACE_LIMIT],
         "visualization": result.get("visualization") or default_visualization(result.get("rows") or [], result.get("cols") or []),

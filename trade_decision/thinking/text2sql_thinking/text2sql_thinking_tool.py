@@ -81,6 +81,7 @@ import requests
 from dotenv import load_dotenv
 
 from trade_decision.thinking.text2sql_thinking.velodb_sql_optimizer import optimize_velodb_sql
+from trade_decision.thinking.text2sql_thinking.coverage_dedupe import dedupe_sql
 from trade_decision.thinking.text2sql_thinking.text2sql_thinking_prompts.text2sql_thinking_prompts_all import (
     NORMALIZE_PROMPT_THINKING_TEMPLATE,
     PROMPT_A_SKELETON_BIBLE_THINKING,
@@ -988,9 +989,11 @@ def run(question: str) -> Dict[str, Any]:
         for attempt_idx in range(1, MAX_SQL_FIX_ATTEMPTS + 1):
             # Only the DB receives the optimized SQL. sql_to_run stays the original
             # for the UI, Prompt B repairs and Prompt C narration.
-            executed_sql = optimize_velodb_sql(sql_to_run)
+            # It also gets the coverage dedupe: one copy per shipment, importer first
+            # (see coverage_dedupe.py in this folder).
+            executed_sql = dedupe_sql(optimize_velodb_sql(sql_to_run))
             if executed_sql != sql_to_run:
-                dbg("VELODB OPTIMIZED SQL (EXECUTED)", executed_sql)
+                dbg("VELODB OPTIMIZED + DEDUPED SQL (EXECUTED)", executed_sql)
             ok, rows, cols, err = run_sql(executed_sql)
             if ok:
                 rows = convert_decimals(rows)

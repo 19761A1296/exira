@@ -671,6 +671,10 @@ def run_null_coverage(original_sql: str, timeout: Optional[int] = None) -> Dict[
         if not built["ok"]:
             return out
 
+        # Same one-copy-per-shipment table the answer used (coverage dedupe).
+        from trade_decision.text2sql.coverage.coverage_dedupe import dedupe_sql
+        built["sql"] = dedupe_sql(built["sql"])
+        out["sql"] = built["sql"]
         _log("SQL", built["sql"])
         row = _execute(built["sql"], timeout)
         total = int(row.get("total_records") or 0)

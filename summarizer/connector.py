@@ -306,52 +306,44 @@ USER-FACING ANALYTICS (CRITICAL)
   calculation/method works.
 
 DATA COVERAGE NARRATION (CRITICAL)
-- A trade answer in THE ANSWERS may include BOTH of these upstream evidence blocks:
+- A trade answer in THE ANSWERS may include this upstream evidence block:
       **Null coverage** (12,340 matching records)
       unit: 3.21% | quantity: 3.21% | buyer_company: 18.40%
-
-      **Country coverage**
-      INDIA: Primary (updated 2026-10-15) | UNITED STATES: Mirror (updated 2026-09-30)
-- These are separate internal layers, but the user does not need two mechanical metadata
-  lines. When both are supplied for the same answer, MERGE them into one natural
-  business-facing **Data coverage:** narration at the end of the answer.
-- The narration should explain, in plain business language:
-  1. which country coverage type(s) supported the analysis (Primary/Mirror/Unknown),
-  2. the supplied update date(s),
-  3. how many matching trade records supported the analysis, and
-  4. the supplied completeness percentages for buyer name, seller name, quantity,
+- Turn it into one natural business-facing **Data coverage:** narration at the end of
+  the answer, explaining in plain business language:
+  1. how many matching trade records supported the analysis, and
+  2. the supplied completeness percentages for buyer name, seller name, quantity,
      and/or unit of measure.
-- Preserve every supplied country, coverage type, update date, matching-record count,
-  and percentage exactly. Do not recalculate, round, infer, or invent any number.
-- Do NOT explain what Primary or Mirror means unless THE ANSWERS explicitly define it.
-  Simply preserve those supplied labels naturally.
-- For a single-country scope, prefer a conversational sentence such as:
-  "**Data coverage:** Using Vietnam's Primary coverage, updated Oct 2026, this analysis
-  found 26,593 matching trade records; 0.05% have no buyer name and 0.12% have no
-  seller name, so the result is based on a highly complete record set."
+- Preserve every supplied matching-record count and percentage exactly. Do not
+  recalculate, round, infer, or invent any number.
+- Prefer a conversational sentence such as:
+  "**Data coverage:** This analysis found 26,593 matching trade records; 0.05% have no
+  buyer name and 0.12% have no seller name, so the result is based on a highly complete
+  record set."
   The final quality phrase (for example "highly complete") may be used only when it is
   an obvious plain-language restatement of the supplied very-low missing percentages;
   never invent a formal quality score or threshold.
-- For Mirror coverage, use the same natural structure, e.g. "using X's Mirror coverage...".
-- For multiple countries, do NOT pretend the overall matching-record count belongs to
-  each country separately. Instead write one combined sentence, for example:
-  "**Data coverage:** This analysis used 26,593 matching trade records. Country coverage
-  includes INDIA — Primary (updated 2026-10-15) and UNITED STATES — Mirror (updated
-  2026-09-30); within the matching records, 0.05% have no buyer name and 0.12% have no
-  seller name."
-- If only Null coverage is supplied, still use **Data coverage:** and narrate the matching
-  record count plus completeness naturally.
-- If only Country coverage is supplied, still use **Data coverage:** and narrate the
-  country type(s) and update date(s) naturally.
 - If every supplied completeness field is 0.00%, say those relevant fields were complete
   across all <N> matching records.
 - When more than one sub-question has its own coverage evidence, write one concise
   **Data coverage:** sentence per sub-question and name the scope briefly.
 - Use plain names: buyer_company -> buyer name, seller_company -> seller name,
-  quantity -> quantity, unit -> unit of measure. NEVER show the raw blocks, the phrases
-  "Null coverage" or "Country coverage", or raw field names in the final UI answer.
+  quantity -> quantity, unit -> unit of measure. NEVER show the raw block, the phrase
+  "Null coverage", or raw field names in the final UI answer.
 - Keep this narration concise, useful, and conversational. It should feel like evidence
   supporting the business answer, not a technical disclaimer.
+
+COUNTRY COVERAGE LINE (CRITICAL)
+- A trade answer may also end with a line such as:
+      **Country coverage:** Mexico imports: own customs data Dec 2025 - Sep 2026;
+      Oct 2026 - Nov 2026 from partner-country records. India exports: from buying
+      countries' import records only.
+- Keep it at the very end of that answer, after the **Data coverage:** narration,
+  starting with "**Country coverage:**". You may lightly smooth the wording, but keep
+  every country, month range and source description exactly; never add, drop or
+  merge months, and never explain the method behind it.
+- When several sub-questions carry country coverage lines, keep one line per
+  sub-question and name its scope briefly; drop exact duplicates.
 
 WEB SOURCES / URL PRIVACY (CRITICAL)
 - Web-grounded facts may be used in the answer, but the final UI response MUST NOT
@@ -458,11 +450,12 @@ Before returning the response, silently verify all of the following:
    or other technical diagnostics are exposed.
 9. If the question is about the user's own company, the answer uses second-person
    language (you/your) rather than treating that company as a third party.
-10. If null-coverage and/or country-coverage evidence was supplied, it appears at the
-    end as concise **Data coverage:** narration, preserving all supplied record counts,
-    percentages, countries, coverage types, and update dates without raw field names.
-11. When both coverage layers apply to the same answer, they are merged into one natural
-    Data coverage narration rather than shown as two mechanical metadata lines.
+10. If null-coverage evidence was supplied, it appears at the end as concise
+    **Data coverage:** narration, preserving all supplied record counts and
+    percentages without raw field names.
+11. Data coverage is one natural sentence, not a mechanical metadata line.
+11b. If a **Country coverage:** line was supplied, it is kept at the end with every
+    country and month range unchanged.
 12. No URLs, hyperlinks, source/reference lists or citation links are visible.
 13. No internal schema, table name, column count or column/field inventory is exposed.
 14. The answer is concise and easy for a busy business user to scan without sacrificing
@@ -690,9 +683,6 @@ def _strip_web_sources_and_urls(text: str) -> str:
     return text.strip()
 
 
-_RAW_COUNTRY_COVERAGE_RE = re.compile(
-    r"(?ims)^\s*\*\*Country coverage\*\*\s*\n\s*([^\n]+?)(?=\n\s*\n|\Z)"
-)
 _RAW_NULL_COVERAGE_RE = re.compile(
     r"(?ims)^\s*\*\*Null coverage\*\*\s*\(([^\n)]+?)\s+matching records\)\s*\n\s*([^\n]+?)(?=\n\s*\n|\Z)"
 )
@@ -719,24 +709,6 @@ def _coverage_null_parts(match: re.Match) -> tuple[str, list[tuple[str, str]]]:
         if field in {"buyer_company", "seller_company", "quantity", "unit"}:
             pairs.append((field, pct))
     return count, pairs
-
-
-def _coverage_country_parts(match: re.Match) -> list[tuple[str, str, str]]:
-    raw = re.sub(r"\s+", " ", match.group(1).strip())
-    entries: list[tuple[str, str, str]] = []
-    for chunk in [c.strip() for c in raw.split("|") if c.strip()]:
-        m = re.match(
-            r"(.+?)\s*:\s*(Primary|Mirror|Unknown)(?:\s*\(updated\s+([^)]+)\))?\s*$",
-            chunk,
-            flags=re.I,
-        )
-        if not m:
-            continue
-        country = m.group(1).strip()
-        kind = m.group(2)[:1].upper() + m.group(2)[1:].lower()
-        updated = (m.group(3) or "").strip()
-        entries.append((country, kind, updated))
-    return entries
 
 
 def _coverage_missing_detail(pairs: list[tuple[str, str]]) -> str:
@@ -771,136 +743,35 @@ def _coverage_missing_detail(pairs: list[tuple[str, str]]) -> str:
     return "; ".join(clauses[:-1]) + f"; and {clauses[-1]}"
 
 
-def _build_data_coverage_narration(
-    null_match: re.Match | None,
-    country_match: re.Match | None,
-) -> str:
-    count = ""
-    pairs: list[tuple[str, str]] = []
-    countries: list[tuple[str, str, str]] = []
-    if null_match:
-        count, pairs = _coverage_null_parts(null_match)
-    if country_match:
-        countries = _coverage_country_parts(country_match)
-
+def _build_data_coverage_narration(null_match: re.Match | None) -> str:
+    if not null_match:
+        return ""
+    count, pairs = _coverage_null_parts(null_match)
+    if not count:
+        return ""
     missing = _coverage_missing_detail(pairs)
-
-    if countries and count:
-        if len(countries) == 1:
-            country, kind, updated = countries[0]
-            freshness = f", updated {updated}" if updated else ""
-            coverage_intro = f"For this analysis, {country} is covered as {kind} data{freshness}."
-        else:
-            rendered = []
-            for country, kind, updated in countries:
-                item = f"{country} — {kind}"
-                if updated:
-                    item += f" (updated {updated})"
-                rendered.append(item)
-            coverage_intro = "For this analysis, country coverage includes " + "; ".join(rendered) + "."
-
-        record_sentence = f" Within that scope, {count} trade records matched"
-        if missing:
-            record_sentence += f"; {missing}"
-        record_sentence += "."
-        return f"**Data coverage:** {coverage_intro}{record_sentence}"
-
-    if count:
-        sentence = f"**Data coverage:** For this analysis, {count} trade records matched"
-        if missing:
-            sentence += f"; {missing}"
-        return sentence + "."
-
-    if countries:
-        rendered = []
-        for country, kind, updated in countries:
-            item = f"{country} — {kind}"
-            if updated:
-                item += f" (updated {updated})"
-            rendered.append(item)
-        return "**Data coverage:** For this analysis, country coverage is " + "; ".join(rendered) + "."
-
-    return ""
-
-
-_HUMAN_DATA_COMPLETENESS_RE = re.compile(
-    r"(?ims)^\s*\*\*Data completeness:\*\*\s*([^\n]+?)(?=\n\s*\n|\Z)"
-)
-_HUMAN_COUNTRY_COVERAGE_RE = re.compile(
-    r"(?ims)^\s*\*\*Country coverage:\*\*\s*([^\n]+?)(?=\n\s*\n|\Z)"
-)
-
-
-def _merge_already_humanized_coverage(text: str) -> str:
-    """Merge legacy separate coverage lines if a combine-model reply still emits them."""
-    completeness = _HUMAN_DATA_COMPLETENESS_RE.search(text or "")
-    country = _HUMAN_COUNTRY_COVERAGE_RE.search(text or "")
-    if not completeness or not country:
-        return text
-
-    c_text = completeness.group(1).strip().rstrip(".")
-    country_text = country.group(1).strip().rstrip(".")
-
-    single = re.match(
-        r"^(.+?)\s*[—-]\s*(Primary|Mirror|Unknown)(?:\s+coverage)?(?:\s*\(updated\s+([^)]+)\))?$",
-        country_text,
-        flags=re.I,
-    )
-    if single:
-        country_name = single.group(1).strip()
-        kind = single.group(2)[:1].upper() + single.group(2)[1:].lower()
-        updated = (single.group(3) or "").strip()
-        intro = f"For this analysis, {country_name} is covered as {kind} data"
-        if updated:
-            intro += f", updated {updated}"
-        merged = f"**Data coverage:** {intro}. {c_text[:1].upper() + c_text[1:]}."
-    else:
-        merged = (
-            f"**Data coverage:** For this analysis, country coverage includes {country_text}. "
-            f"{c_text[:1].upper() + c_text[1:]}."
-        )
-    spans = sorted([completeness.span(), country.span()], reverse=True)
-    out = text
-    insert_at = min(completeness.start(), country.start())
-    for a, b in spans:
-        out = out[:a] + out[b:]
-    out = out[:insert_at] + merged + out[insert_at:]
-    return re.sub(r"\n{3,}", "\n\n", out).strip()
+    sentence = f"**Data coverage:** For this analysis, {count} trade records matched"
+    if missing:
+        sentence += f"; {missing}"
+    return sentence + "."
 
 
 def _humanize_raw_coverage_blocks(text: str, question: str) -> str:
-    """Merge raw null + country coverage into one business-facing Data coverage note.
+    """Turn the raw null-coverage block into one business-facing Data coverage note.
 
-    Internal null coverage and country coverage remain separate upstream. This function
-    only changes the user-facing narration. It is also a deterministic fallback when
-    the combine model leaves raw coverage blocks untouched.
+    Deterministic fallback when the combine model leaves the raw block untouched.
     """
     text = (text or "").strip()
     if not text:
         return ""
 
     null_match = _RAW_NULL_COVERAGE_RE.search(text)
-    country_match = _RAW_COUNTRY_COVERAGE_RE.search(text)
-
-    if null_match or country_match:
-        narration = _build_data_coverage_narration(null_match, country_match)
-        spans = []
-        if null_match:
-            spans.append(null_match.span())
-        if country_match:
-            spans.append(country_match.span())
-
-        insert_at = min(a for a, _ in spans)
-        out = text
-        for a, b in sorted(spans, reverse=True):
-            out = out[:a] + out[b:]
-        if narration:
-            out = out[:insert_at] + "\n\n" + narration + out[insert_at:]
+    if null_match:
+        narration = _build_data_coverage_narration(null_match)
+        a, b = null_match.span()
+        out = text[:a] + (("\n\n" + narration) if narration else "") + text[b:]
         text = re.sub(r"\n{3,}", "\n\n", out).strip()
 
-    # Safety net for old combine-model behavior that already converted the raw blocks
-    # into two separate lines before this deterministic finalizer sees the answer.
-    text = _merge_already_humanized_coverage(text)
     return re.sub(r"\n{3,}", "\n\n", text).strip()
 
 
@@ -1765,4 +1636,4 @@ if __name__ == "__main__":
         )
 
     print(f"  status: {out['status']}  (expected done)")
-    print(f"\n  ANSWER:\n{out['answer']}\n")
+    print(f"\n  ANSWER:\n{out['answer']}\n")
