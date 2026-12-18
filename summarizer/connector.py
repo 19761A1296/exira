@@ -1211,6 +1211,33 @@ def _call_trade_handler(fn, question: str, node: dict):
     return fn(question)
 
 
+# ───────────────────────── trade polisher hook ─────────────────────────
+
+
+def _polish_trade_text(result: dict, question: str, node: dict) -> str:
+    """
+    Run trade_decision/trade_polisher.py on one finished TRADE result.
+
+    Returns the polished text. On any error, or if the polisher returns
+    nothing, the original mini connector text is returned unchanged.
+    """
+    raw_text = (result.get("text") or "").strip()
+    if not raw_text:
+        return raw_text
+    try:
+        from trade_decision.trade_polisher import polish_trade_result
+        polished = polish_trade_result(dict(result), question, node)
+        polished_text = str((polished or {}).get("text") or "").strip()
+        if polished_text:
+            if polished_text != raw_text:
+                _log(f"{node.get('id', '')} polished", polished_text)
+            return polished_text
+    except Exception as exc:
+        print(f"connector: trade_polisher failed for {node.get('id', '')}:",
+              type(exc).__name__, exc)
+    return raw_text
+
+
 # ───────────────────────── the run ─────────────────────────
 
 
@@ -1226,12 +1253,27 @@ class FlowRun:
         self.questions = {q["id"]: q for q in self.flow.get("questions", [])}
         self.queue = [qid for level in self.flow.get("order", []) for qid in level]
         self.multi = len(self.questions) > 1
-        self.answers = {}          # qid -> text shown to the user
+        self.answers = {}          # qid -> text shown to the user (polished)
+        self.raw_answers = {}      # qid -> unpolished text, for dependent nodes
         self.asked = {}            # qid -> the question actually sent
         self.failed = []           # qids that produced nothing
         self.clarified = set()     # qids that already paused for a clarification
         self.position = 0          # index into self.queue
         self.stopped_reason = ""
+
+    def _dependency_answer(self, qid: str) -> str:
+        """Unpolished answer for dependent nodes; falls back to the shown answer.
+
+        getattr keeps FlowRun objects pickled before raw_answers existed working.
+        """
+        raw = getattr(self, "raw_answers", {}) or {}
+        return str(raw.get(qid) or self.answers.get(qid) or "")
+
+    def _store_answer(self, qid: str, text: str, raw_text: str = "") -> None:
+        if not hasattr(self, "raw_answers"):
+            self.raw_answers = {}
+        self.answers[qid] = text
+        self.raw_answers[qid] = raw_text or text
 
     # ---- public -------------------------------------------------
 
@@ -1257,7 +1299,16 @@ class FlowRun:
         text = (text or "").strip()
 
         if text:
-            self.answers[qid] = text
+            node = self.questions.get(qid) or {}
+            shown = text
+            if str(node.get("route") or "TRADE").upper() == "TRADE":
+                shown = _polish_trade_text(
+                    {"text": text, "ok": True, "pending": False,
+                     "needs_answer": False},
+                    self.asked.get(qid, node.get("text", "")),
+                    node,
+                )
+            self._store_answer(qid, shown, raw_text=text)
             _log(f"{qid} answered after a clarification")
         else:
             self.failed.append(qid)
@@ -1312,10 +1363,11 @@ class FlowRun:
                     _log(f"{qid} trade failure and {blocked} depend on it — stopping")
                     return self._stopped()
                 if failure_text:
-                    self.answers[qid] = failure_text
+                    self._store_answer(qid, failure_text)
                 _log(f"{qid} trade failure, nothing depends on it — keeping the failure message")
             elif outcome["text"]:
-                self.answers[qid] = outcome["text"]
+                self._store_answer(qid, outcome["text"],
+                                   raw_text=outcome.get("raw_text", ""))
             else:
                 self.failed.append(qid)
                 blocked = dependants_of(self.flow, qid)
@@ -1342,7 +1394,7 @@ class FlowRun:
 
         dependency_parts = []
         for d in deps:
-            answer = str(self.answers[d] or "")
+            answer = self._dependency_answer(d)
             if len(answer) > CONNECTOR_DEPENDENCY_HARD_LIMIT:
                 raise RuntimeError(
                     f"Dependency answer for {d} exceeds the safe rewrite context limit; refusing to silently truncate it."
@@ -1358,7 +1410,7 @@ class FlowRun:
         if str(node.get("route") or "").upper() == "TRADE":
             deterministic = _deterministic_dependency_trade_rewrite(
                 node.get("text", ""),
-                [str(self.answers[d] or "") for d in deps],
+                [self._dependency_answer(d) for d in deps],
             )
             if deterministic:
                 _log(f"{node['id']} rewritten deterministically", deterministic)
@@ -1402,7 +1454,7 @@ class FlowRun:
                 "id": d,
                 "route": str(parent.get("route") or "").upper(),
                 "asked": self.asked.get(d, parent.get("text", "")),
-                "answer": str(self.answers.get(d) or "")[:1500],
+                "answer": self._dependency_answer(d)[:1500],
             })
         return {
             "derived": any(p["route"] in ("WEB", "PERSONAL") for p in parents),
@@ -1447,6 +1499,13 @@ class FlowRun:
                 return {"text": "", "pending": False, "needs_answer": True}
 
             text = (result.get("text") or "").strip()
+            raw_text = text
+
+            # Trade Polisher: once per finished TRADE node, after the mini
+            # connector. Failed results (ok=False) are left untouched so error
+            # messages reach the user as they are. Dependent nodes get raw_text.
+            if route == "TRADE" and result.get("ok") and text:
+                text = _polish_trade_text(result, question, node)
 
             # WEB routes may intentionally combine the trade engine with public web.
             # TRADE routes must remain grounded in the trade database: a DB failure may
@@ -1456,6 +1515,7 @@ class FlowRun:
                 extra = (web(question) if web else "").strip()
                 if extra:
                     text = f"{text}\n\n{extra}".strip() if text else extra
+                    raw_text = text
 
             # Any completed TRADE result with ok=False is a hard evidence failure.
             # Pending/clarification states were already handled above.  Do not treat a
@@ -1463,7 +1523,8 @@ class FlowRun:
             # or another TRADE node.
             hard_failure = bool(route == "TRADE" and not result.get("ok"))
 
-            return {"text": text, "pending": False, "needs_answer": False,
+            return {"text": text, "raw_text": raw_text,
+                    "pending": False, "needs_answer": False,
                     "hard_failure": hard_failure}
 
         except Exception as exc:
@@ -1636,4 +1697,4 @@ if __name__ == "__main__":
         )
 
     print(f"  status: {out['status']}  (expected done)")
-    print(f"\n  ANSWER:\n{out['answer']}\n")
+    print(f"\n  ANSWER:\n{out['answer']}\n")
