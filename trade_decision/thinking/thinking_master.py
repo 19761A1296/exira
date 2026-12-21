@@ -163,8 +163,10 @@ TOOLS (a separate router picks the tool for each sub-question; you only write th
 {skeleton}
 SKELETON>>>
 2) UN Comtrade (comtrade): official country-level goods trade statistics (reporter and
-   partner countries, World totals, imports/exports, HS 2/4/6 digits, yearly up to 2025
-   and monthly). No companies, buyers, ports or shipments. Can answer:
+   partner countries, World totals, imports/exports, HS 2/4/6 digits, yearly and monthly).
+   Actual period availability is determined at runtime; never avoid Comtrade because a
+   requested date looks newer than an example/default. No companies, buyers, ports or
+   shipments. Can answer:
 <<<COMTRADE_SKELETON
 {comtrade_skeleton}
 COMTRADE_SKELETON>>>
@@ -300,7 +302,20 @@ def run_step(n: int, decision: Dict[str, Any]) -> Dict[str, Any]:
             result = _from_web(thinking_webtool.run(sub_q))
         elif tagged["tool"] == TOOL_COMTRADE:
             print(f"[THINKING COMTRADE] {sub_q}")
-            result = _from_text2sql(run_comtrade(sub_q))      # same result shape as text2sql_thinking
+            comtrade_out = run_comtrade(sub_q)
+            data_status = str(comtrade_out.get("data_status") or "").upper().strip()
+            if not data_status and comtrade_out.get("stage") == "success" and not (comtrade_out.get("rows") or []):
+                data_status = "NO_DATA"
+
+            if data_status == "NO_DATA":
+                upper_q = (sub_q or "").upper()
+                print(f"[THINKING FALLBACK] COMTRADE NO DATA -> TEXT2SQL: {upper_q}")
+                result = _from_text2sql(run_text2sql(upper_q))
+                result["tool"] = "text2sql"
+                result["fallback_from"] = "comtrade"
+                result["fallback_reason"] = "NO_DATA"
+            else:
+                result = _from_text2sql(comtrade_out)      # same result shape as text2sql_thinking
         else:
             upper_q = (sub_q or "").upper()
             print(f"[THINKING TEXT2SQL] {upper_q}")

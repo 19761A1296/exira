@@ -167,6 +167,17 @@ PROMPT_C_MAX_TOKENS = _env_int("COMTRADE_PROMPT_C_MAX_TOKENS", "PROMPT_C_MAX_TOK
 MAX_SQL_FIX_ATTEMPTS = _env_int("COMTRADE_MAX_SQL_FIX_ATTEMPTS", "MAX_SQL_FIX_ATTEMPTS", 3)
 TRANSIENT_RETRY_DELAY_SECONDS = float(_env("COMTRADE_VELODB_TRANSIENT_RETRY_DELAY_SECONDS",
                                            "VELODB_TRANSIENT_RETRY_DELAY_SECONDS", "1.0"))
+COMTRADE_AVAILABILITY_CACHE_SECONDS = _env_int(
+    "COMTRADE_AVAILABILITY_CACHE_SECONDS",
+    "COMTRADE_AVAILABILITY_CACHE_SECONDS",
+    300,
+)
+
+_COMTRADE_AVAILABILITY_CACHE: Dict[str, Any] = {
+    "loaded_at": 0.0,
+    "latest_year": None,
+    "latest_month_key": None,
+}
 
 # ---------------- VeloDB (Apache Doris, MySQL protocol) ----------------
 VELODB_HOST = _env("COMTRADE_VELODB_HOST", "VELODB_HOST", "")
@@ -591,11 +602,13 @@ def build_trade_agent_prompt(session: Dict[str, Any], sec: Dict[str, Any], norma
         "active_focus": {"user_memory": memory},
         "last_followups_sets": sec.get("last_followups_sets", []),
         "prompt_a_skeleton": PROMPT_A_SKELETON_BIBLE,
+        "runtime_data_availability": get_comtrade_data_availability(),
         "schema": SCHEMA_CONTEXT,
         "output_actions": ["ANSWER_DIRECT", "ASK_CLARIFICATION", "CONFIRM_QUERY"],
     }
-    return TRADE_AGENT_PROMPT_TEMPLATE.replace(
+    prompt = TRADE_AGENT_PROMPT_TEMPLATE.replace(
         "{TRADE_AGENT_INPUT_JSON}", json.dumps(payload, ensure_ascii=False, default=str))
+    return f"{_availability_prompt_override(get_comtrade_data_availability())}\n\n{prompt}"
 
 
 def fallback_trade_agent(sec: Dict[str, Any], normalized_message: str) -> Dict[str, Any]:
@@ -662,8 +675,9 @@ def build_followup_agent_prompt(session: Dict[str, Any], sec: Dict[str, Any]) ->
         "prompt_a_skeleton": PROMPT_A_SKELETON_BIBLE,
         "user_memory": user_memory(session),
     }
-    return FOLLOWUP_AGENT_PROMPT_TEMPLATE.replace(
+    prompt = FOLLOWUP_AGENT_PROMPT_TEMPLATE.replace(
         "{FOLLOWUP_AGENT_INPUT_JSON}", json.dumps(payload, ensure_ascii=False, default=str))
+    return f"{_availability_prompt_override(get_comtrade_data_availability())}\n\n{prompt}"
 
 
 def generate_post_execution_followups(session: Dict[str, Any], sec: Dict[str, Any]) -> List[str]:
@@ -685,37 +699,45 @@ def generate_post_execution_followups(session: Dict[str, Any], sec: Dict[str, An
 # PROMPT A / B / C
 # =========================================================
 def build_prompt_a(user_query: str) -> str:
-    # The comtrade Prompt A carries its own VeloDB dialect contract; nothing is prepended.
-    return (PROMPT_A_TEMPLATE
-            .replace("{current_date}", current_date_pretty())
-            .replace("{user_query}", user_query))
+    # Runtime availability is authoritative. The static prompt still contains
+    # historical 2025 examples/defaults; this prefix overrides them so the
+    # database can advance without a code/prompt edit.
+    availability = _availability_prompt_override(get_comtrade_data_availability())
+    prompt = (PROMPT_A_TEMPLATE
+              .replace("{current_date}", current_date_pretty())
+              .replace("{user_query}", user_query))
+    return f"{availability}\n\n{prompt}"
 
 
 def build_prompt_b(user_query: str, interpretation: str, plan: str, attempt_history: str,
                    latest_sql: str, latest_error: str, attempt_index: int) -> str:
-    return (PROMPT_B_TEMPLATE
-            .replace("{current_date}", current_date_pretty())
-            .replace("{user_query}", user_query)
-            .replace("{interpretation_summary}", interpretation)
-            .replace("{sql_implementation_plan}", plan)
-            .replace("{schema_description}", SCHEMA_DESCRIPTION)
-            .replace("{attempt_history}", attempt_history)
-            .replace("{latest_sql}", latest_sql)
-            .replace("{latest_error}", latest_error)
-            .replace("{latest_attempt_index}", str(attempt_index)))
+    availability = _availability_prompt_override(get_comtrade_data_availability())
+    prompt = (PROMPT_B_TEMPLATE
+              .replace("{current_date}", current_date_pretty())
+              .replace("{user_query}", user_query)
+              .replace("{interpretation_summary}", interpretation)
+              .replace("{sql_implementation_plan}", plan)
+              .replace("{schema_description}", SCHEMA_DESCRIPTION)
+              .replace("{attempt_history}", attempt_history)
+              .replace("{latest_sql}", latest_sql)
+              .replace("{latest_error}", latest_error)
+              .replace("{latest_attempt_index}", str(attempt_index)))
+    return f"{availability}\n\n{prompt}"
 
 
 def build_prompt_c(user_query: str, interpretation: str, plan: str, executed_sql: str,
                    rows: List[Dict[str, Any]], cols: List[str]) -> str:
-    return (PROMPT_C_TEMPLATE
-            .replace("{current_date}", current_date_pretty())
-            .replace("{user_query}", user_query)
-            .replace("{interpretation_summary}", interpretation)
-            .replace("{sql_implementation_plan}", plan)
-            .replace("{executed_sql}", executed_sql)
-            .replace("{row_count}", str(len(rows)))
-            .replace("{column_names}", ", ".join(cols))
-            .replace("{result_rows}", json.dumps(rows[:RESULT_ROWS_TRACE_LIMIT], ensure_ascii=False, default=str)))
+    availability = _availability_prompt_override(get_comtrade_data_availability())
+    prompt = (PROMPT_C_TEMPLATE
+              .replace("{current_date}", current_date_pretty())
+              .replace("{user_query}", user_query)
+              .replace("{interpretation_summary}", interpretation)
+              .replace("{sql_implementation_plan}", plan)
+              .replace("{executed_sql}", executed_sql)
+              .replace("{row_count}", str(len(rows)))
+              .replace("{column_names}", ", ".join(cols))
+              .replace("{result_rows}", json.dumps(rows[:RESULT_ROWS_TRACE_LIMIT], ensure_ascii=False, default=str)))
+    return f"{availability}\n\n{prompt}"
 
 
 def parse_prompt_a_output(text: str) -> Dict[str, str]:
@@ -859,6 +881,136 @@ def run_sql(sql: str) -> Tuple[bool, List[Dict[str, Any]], List[str], str]:
                     closer.close()
             except Exception:
                 pass
+
+
+# =========================================================
+# RUNTIME COMTRADE DATA AVAILABILITY
+# =========================================================
+
+def get_comtrade_data_availability(force: bool = False) -> Dict[str, Any]:
+    """Read the latest periods actually present in the COMTRADE database.
+
+    This deliberately replaces calendar hardcoding. The values are cached for a
+    few minutes because availability changes far less often than user queries.
+    Failure to read the anchors does not fail a user query; explicit periods are
+    still queried exactly as requested and the SQL result remains authoritative.
+    """
+
+    now = time.time()
+    cached_at = float(_COMTRADE_AVAILABILITY_CACHE.get("loaded_at") or 0.0)
+    if (
+        not force
+        and cached_at
+        and now - cached_at < COMTRADE_AVAILABILITY_CACHE_SECONDS
+    ):
+        return dict(_COMTRADE_AVAILABILITY_CACHE)
+
+    latest_year = None
+    latest_month_key = None
+    errors: List[str] = []
+
+    ok, rows, _, err = run_sql(
+        "SELECT MAX(ref_year) AS latest_year FROM comtrade_yearly"
+    )
+    if ok and rows:
+        try:
+            value = rows[0].get("latest_year")
+            latest_year = int(value) if value is not None else None
+        except Exception:
+            latest_year = None
+    elif err:
+        errors.append(f"yearly: {err}")
+
+    ok, rows, _, err = run_sql(
+        "SELECT MAX(ref_year * 100 + ref_month) AS latest_month_key "
+        "FROM comtrade_monthly WHERE ref_month BETWEEN 1 AND 12"
+    )
+    if ok and rows:
+        try:
+            value = rows[0].get("latest_month_key")
+            latest_month_key = int(value) if value is not None else None
+        except Exception:
+            latest_month_key = None
+    elif err:
+        errors.append(f"monthly: {err}")
+
+    _COMTRADE_AVAILABILITY_CACHE.update(
+        {
+            "loaded_at": now,
+            "latest_year": latest_year,
+            "latest_month_key": latest_month_key,
+            "error": "; ".join(errors),
+        }
+    )
+    return dict(_COMTRADE_AVAILABILITY_CACHE)
+
+
+def _availability_prompt_override(info: Dict[str, Any]) -> str:
+    latest_year = info.get("latest_year")
+    latest_month_key = info.get("latest_month_key")
+
+    if isinstance(latest_month_key, int) and latest_month_key >= 100001:
+        latest_month = f"{latest_month_key // 100:04d}-{latest_month_key % 100:02d}"
+    else:
+        latest_month = "UNKNOWN"
+
+    year_text = str(latest_year) if latest_year else "UNKNOWN"
+
+    return f"""RUNTIME DATA AVAILABILITY OVERRIDE - HIGHEST PRIORITY
+- Actual latest year currently present in comtrade_yearly: {year_text}
+- Actual latest month currently present in comtrade_monthly: {latest_month}
+- These runtime values OVERRIDE every fixed 2025 / 2025-12 availability anchor,
+  example, default, or statement elsewhere in this prompt.
+- NEVER reject or reroute an explicit requested year/month merely because it is
+  later than a legacy example. Query the requested period exactly as written.
+- For 'latest', 'recent', 'current', no-timeframe defaults, and rolling windows,
+  use the runtime anchors above when known. If an anchor is UNKNOWN, determine
+  the latest period from the relevant table with MAX(ref_year) / MAX(period_key)
+  rather than assuming a fixed calendar year.
+- Do not state that a period is unavailable before executing the database query.
+  Availability is a runtime data fact, not a hardcoded prompt fact.
+""".strip()
+
+
+_NO_DATA_NARRATIVE_MARKERS = (
+    "data for ",
+    " is not yet available",
+    "there is no reported trade matching those criteria",
+    "monthly data is not available",
+    "none met the conditions required for this analysis",
+)
+
+
+def classify_comtrade_data_status(result: Dict[str, Any]) -> Tuple[str, str]:
+    """Return (HAS_DATA|NO_DATA|ERROR, reason) for orchestration.
+
+    ``NO_DATA`` is intentionally separate from technical failure so the outer
+    Mini Connector can fall back to shipment Text2SQL only when the country-level
+    database genuinely has no usable result for the requested scope.
+    """
+
+    stage = str(result.get("stage") or "").strip().lower()
+    if stage != "success":
+        return "ERROR", stage or "unknown_stage"
+
+    rows = result.get("rows") or []
+    narrative = str(result.get("narrative") or "").strip().lower()
+
+    if not rows:
+        return "NO_DATA", "zero_rows"
+
+    # Prompt C uses standardized no-data language. This also catches aggregate
+    # queries that return one COALESCE(..., 0) row even when no underlying records
+    # exist for the requested period.
+    if (
+        ("data for " in narrative and " is not yet available" in narrative)
+        or "there is no reported trade matching those criteria" in narrative
+        or "monthly data is not available" in narrative
+        or "none met the conditions required for this analysis" in narrative
+    ):
+        return "NO_DATA", "narrative_no_data"
+
+    return "HAS_DATA", "rows_returned"
 
 
 # =========================================================
@@ -1014,6 +1166,9 @@ def run(question: str) -> Dict[str, Any]:
             normalized = raw_question
         out = execute_prompt_pipeline(normalized)
         out["normalized_query"] = normalized
+    data_status, data_status_reason = classify_comtrade_data_status(out)
+    out["data_status"] = data_status
+    out["data_status_reason"] = data_status_reason
     out["question"] = raw_question
     out["seconds"] = round(time.time() - started, 2)
     return out
@@ -1286,7 +1441,12 @@ def _confirm_impl(sid: str, session: Dict[str, Any], sec: Dict[str, Any], decisi
         "rows": (result.get("rows") or [])[:RESULT_ROWS_TRACE_LIMIT],
         "visualization": result.get("visualization") or default_visualization(result.get("rows") or [],
                                                                                result.get("cols") or []),
-        "meta": {"stage": result.get("stage"), "source": "comtrade"},
+        "meta": {
+            "stage": result.get("stage"),
+            "source": "comtrade",
+            "data_status": classify_comtrade_data_status(result)[0],
+            "data_status_reason": classify_comtrade_data_status(result)[1],
+        },
         "pre_check": result.get("pre_check"),
     }
     if result.get("error"):

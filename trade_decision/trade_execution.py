@@ -64,8 +64,12 @@ UN Comtrade official COUNTRY-LEVEL goods trade statistics.
 It knows reporter countries, partner countries (and the World),
 import / export flows, HS codes at 2, 4 or 6 digits, trade value,
 quantity, net weight, unit value, mode of transport, mirror data,
-yearly data (latest complete year 2025) and monthly data, and the
-analytical engines listed in the COMTRADE SKELETON.
+yearly data and monthly data, and the analytical engines listed in
+the COMTRADE SKELETON.
+Its actual latest available period is determined at execution time
+from the database. NEVER choose another executor merely because the
+requested year/month is newer than a date mentioned in an example or
+capability prompt.
 It has NO companies, buyers, sellers, ports, states, cities or
 shipments.
 
@@ -141,10 +145,45 @@ Tie-break rules:
 4. When the user's own country trade is asked ("our country's exports",
    "India's rice exports") → COMTRADE. When the user's own COMPANY trade
    is asked ("our exports", "my shipments") → TEXT2SQL.
-5. If both databases could answer the same requirement and the wording
-   does not decide it, prefer TEXT2SQL (EXIRA's own shipment data) and
-   say so in reason.
+5. COUNTRY/MARKET-GRAIN PRIORITY: when both databases could answer a
+   country/market-level requirement, COMTRADE is always the primary
+   executor. This priority is independent of the requested year/month.
+   Runtime orchestration owns the fallback: if COMTRADE successfully
+   executes but returns NO DATA for that exact scope, the same task may
+   be retried against TEXT2SQL. Do NOT pre-emptively choose TEXT2SQL
+   because you think Comtrade may not contain that period.
+6. The no-data fallback rule does NOT apply to firm-level requirements.
+   Company/buyer/seller/port/shipment questions remain TEXT2SQL-first
+   because COMTRADE does not contain that grain.
 
+
+
+
+======================================================================
+MARKET-GRAIN COMTRADE-FIRST RULE (CRITICAL)
+======================================================================
+
+For every country/market-grain requirement supported by COMTRADE, route
+the task to COMTRADE FIRST regardless of the requested period.
+
+Examples that are COMTRADE-first:
+- India's rice exports in 2026
+- Germany's imports of HS 1006 in any requested year
+- top export markets for Vietnam
+- countries with strongest demand / growth / competition for an HS code
+- world market size / country share / partner-country concentration
+
+Do not encode or infer a fixed "Comtrade is only available through YEAR"
+rule here. The database changes over time. The COMTRADE executor checks
+its actual data at runtime.
+
+If COMTRADE returns real data, use it.
+If COMTRADE completes successfully but returns NO DATA for the requested
+scope, runtime orchestration may retry the SAME task against TEXT2SQL.
+If COMTRADE fails technically (timeout, DB outage, SQL/pipeline error),
+that is NOT a no-data signal and must not silently switch evidence source.
+If COMTRADE asks a clarification, preserve that clarification; do not
+fallback merely to avoid asking the user.
 
 ======================================================================
 AUTHORITATIVE CAPABILITY SOURCE

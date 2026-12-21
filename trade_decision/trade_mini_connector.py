@@ -474,6 +474,122 @@ def _failure_result(
 
 
 # ============================================================
+# COMTRADE -> TEXT2SQL NO-DATA FALLBACK
+# ============================================================
+
+def _comtrade_result_is_no_data(result: Dict[str, Any]) -> bool:
+    """Return True only for a genuine COMTRADE no-data outcome.
+
+    This intentionally does NOT treat executor errors, timeouts, SQL failures,
+    pending states, or clarifications as no data. The preferred signal is the
+    machine-readable ``trace.meta.data_status`` emitted by comtrade_tool.py.
+    A zero-row successful trace is retained as a backward-compatible fallback.
+    """
+
+    if str(result.get("executor") or "").upper() != "COMTRADE":
+        return False
+
+    if result.get("pending") or result.get("needs_answer"):
+        return False
+
+    data = result.get("data")
+    if not isinstance(data, dict):
+        return False
+
+    meta = data.get("meta") or {}
+    if not isinstance(meta, dict):
+        meta = {}
+
+    data_status = str(meta.get("data_status") or "").upper().strip()
+    if data_status == "NO_DATA":
+        return True
+    if data_status in {"HAS_DATA", "ERROR"}:
+        return False
+
+    # Backward-compatible signal for older COMTRADE handlers.
+    stage = str(meta.get("stage") or "").lower().strip()
+    rows = data.get("rows")
+    return stage == "success" and isinstance(rows, list) and len(rows) == 0
+
+
+def _execute_comtrade_with_text2sql_fallback(
+    task: Dict[str, Any],
+    *,
+    text2sql_handler: Callable,
+    thinking_handler: Callable,
+    comtrade_handler: Optional[Callable],
+) -> Dict[str, Any]:
+    """Run COMTRADE first; retry the same market task in TEXT2SQL only on NO DATA.
+
+    The fallback is deliberately evidence-aware:
+      * NO DATA -> TEXT2SQL fallback
+      * COMTRADE technical failure -> no silent fallback
+      * clarification/pending -> preserve user interaction
+      * real COMTRADE rows -> keep COMTRADE
+
+    The same original HS scope stays on the copied task. The route-specific
+    handlers therefore build the correct COMTRADE (<=6 digit) or TEXT2SQL
+    (full-code) HS contract from the same authoritative scope.
+    """
+
+    task_id = str(task.get("task_id") or task.get("id") or "trade-task").strip()
+
+    raw_primary = route_trade_task(
+        task=task,
+        text2sql_handler=text2sql_handler,
+        thinking_handler=thinking_handler,
+        comtrade_handler=comtrade_handler,
+    )
+    primary = normalize_executor_result(
+        raw_primary,
+        executor="COMTRADE",
+        task_id=task_id,
+    )
+
+    if not _comtrade_result_is_no_data(primary):
+        return primary
+
+    print(
+        f"[MINI CONNECTOR] {task_id}: COMTRADE returned NO DATA; "
+        "retrying the same market task with TEXT2SQL"
+    )
+
+    fallback_task = dict(task)
+    fallback_task["trade_executor"] = "TEXT2SQL"
+    fallback_task["fallback_from"] = "COMTRADE"
+    fallback_task["fallback_reason"] = "NO_DATA"
+
+    raw_fallback = route_trade_task(
+        task=fallback_task,
+        text2sql_handler=text2sql_handler,
+        thinking_handler=thinking_handler,
+        comtrade_handler=comtrade_handler,
+    )
+    fallback = normalize_executor_result(
+        raw_fallback,
+        executor="TEXT2SQL",
+        task_id=task_id,
+    )
+
+    fallback["fallback_from"] = "COMTRADE"
+    fallback["fallback_reason"] = "NO_DATA"
+    fallback["primary_executor"] = "COMTRADE"
+    fallback["primary_no_data_text"] = str(primary.get("text") or "").strip()
+
+    # Preserve compact provenance for traces/debugging without changing the
+    # user-facing answer or later dependency evidence.
+    fallback["fallback_trace"] = {
+        "primary_executor": "COMTRADE",
+        "primary_data_status": str(
+            (((primary.get("data") or {}).get("meta") or {}).get("data_status") or "NO_DATA")
+        ),
+        "fallback_executor": "TEXT2SQL",
+    }
+
+    return fallback
+
+
+# ============================================================
 # EXECUTE ONE ATOMIC TRADE TASK
 # ============================================================
 
@@ -532,23 +648,26 @@ def _execute_atomic_task(
 
     if executor in ONE_SHOT_EXECUTORS:
 
-        raw_result = route_trade_task(
-            task=task,
-            text2sql_handler=
-                text2sql_handler,
-            thinking_handler=
-                thinking_handler,
-            comtrade_handler=
-                comtrade_handler,
-        )
+        if executor == "COMTRADE":
+            result = _execute_comtrade_with_text2sql_fallback(
+                task,
+                text2sql_handler=text2sql_handler,
+                thinking_handler=thinking_handler,
+                comtrade_handler=comtrade_handler,
+            )
+        else:
+            raw_result = route_trade_task(
+                task=task,
+                text2sql_handler=text2sql_handler,
+                thinking_handler=thinking_handler,
+                comtrade_handler=comtrade_handler,
+            )
 
-        result = (
-            normalize_executor_result(
+            result = normalize_executor_result(
                 raw_result,
                 executor=executor,
                 task_id=task_id,
             )
-        )
 
         # Database executors must not create a Thinking-style loop.
         if (
@@ -1354,9 +1473,7 @@ def execute_trade_parent(
                 ),
 
             "executor":
-                task[
-                    "trade_executor"
-                ],
+                (result.get("executor") or task["trade_executor"]),
 
             "parts": {
                 parent_id:
