@@ -57,7 +57,6 @@ from summarizer.user_summary import build_user_summary
 from summarizer.user_summary_aggregate import aggregate
 from summarizer.clarify import options_from, answers_question, rejection_message
 from summarizer.answer_recall import summarise_answers, capture, preview
-from summarizer.hs_scope_recall import answer_hs_scope_recall
 from summarizer.captured_response_memory import compact_captured_responses, stamp_execution_context
 from trade_decision.trade_decision_orchestrator import attach_trade_decisions
 from trade_decision.trade_mini_connector import execute_trade_parent
@@ -3490,25 +3489,9 @@ def handle_message(text: str, from_list: bool = False):
     qr.step("understand")
     memory = build_memory()
 
-    # ---- deterministic HS-scope recall ----
-    # "Which HS code did you use for that analysis?" is not a new trade query.
-    # Answer from the exact active scope/cache before Analyzer -> Flow Builder.
-    hs_recall = answer_hs_scope_recall(
-        text,
-        current_scope=(ENGINE.current_scope(S.sid) if S.sid else {}),
-        hs_cache=memory.get("hs_cache") or {},
-        recent_questions=S.append_queries,
-        captured_responses=S.answers,
-    )
-    if hs_recall is not None:
-        S.last_route = "HS_SCOPE_RECALL"
-        S.last_flow = None
-        push_turn(
-            "assistant",
-            hs_recall,
-            {"route": "HS_SCOPE_RECALL", "scope": ENGINE.current_scope(S.sid) if S.sid else {}},
-        )
-        return
+    # Every typed question goes to the Analyzer. "Which HS code did you use for
+    # that analysis?" is handled there as ANSWER_RECALL (summarizer/answer_recall.py
+    # reads the HS scope stored in each captured answer's trace).
 
     # ---- suggested question is already standalone ----
     #
@@ -5053,7 +5036,7 @@ def render_trace(trace: dict):
         with tabs[1]:
             if trace.get("sql"):
                 st.markdown('<div class="exira-debug-heading">SQL from Prompt A</div>', unsafe_allow_html=True)
-                _debug_html(trace["sql"])
+                st.code(trace["sql"], language="sql", wrap_lines=True)   # built-in copy button
             else:
                 st.caption("No SQL attached to this response.")
 
@@ -5061,7 +5044,7 @@ def render_trace(trace: dict):
             executed = trace.get("executed_sql") or ""
             if executed and executed.strip() != (trace.get("sql") or "").strip():
                 st.markdown('<div class="exira-debug-heading">VeloDB optimized + deduped SQL (executed)</div>', unsafe_allow_html=True)
-                _debug_html(executed)
+                st.code(executed, language="sql", wrap_lines=True)       # built-in copy button
 
         with tabs[2]:
             if rows:

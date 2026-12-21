@@ -464,6 +464,9 @@ shortened or recapped.
   "recap everything so far"            -> all
   "give me the whole conversation"     -> all
   "what have you told me today"        -> all
+  "which HS code did you use for that" -> last
+  "did you include all these HS codes" -> last
+  "what HS codes were in each answer"  -> all
  
 recall_scope is "last" when they mean the previous answer, and "all" when they
 mean the session as a whole. When it is not clear, use "last".
@@ -478,7 +481,10 @@ NOT ANSWER_RECALL
 - "what did I ask earlier" is about the user's own QUESTIONS, not your answers.
 - "summarise my trade profile" is about their company.
 - "summarise demand for cotton" is a new trade question.
-Those three stay NEW_INTENT. The test is whether they are asking you to go back
+- "which HS code does my company trade the most by value", "top buyers for my
+  highest-value export HS code" ask for NEW data about their HS codes, not about
+  an HS scope you used earlier.
+Those stay NEW_INTENT. The test is whether they are asking you to go back
 over something you already said.
 
 TRADE ENTITY NORMALIZATION — SMALL, HIGH-CONFIDENCE CORRECTIONS ONLY

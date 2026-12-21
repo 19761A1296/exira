@@ -338,6 +338,9 @@ _CONJ_BEFORE_RE = re.compile(r"(?i)\s*(?:,|&|\band\b|\bor\b)\s*(?:and\s+)?$")
 _BARE_PAREN_RE = re.compile(r"\(\s*(\d[\d.\s/,]*\d)\s*\)")
 _DASH_CODE_RE = re.compile(r"(?<=[A-Za-z])\s*[-\u2013\u2014]\s*(\d[\d.\s]*\d)(?![\d.])")
 _SHARED_SCOPE_RE = re.compile(r"(?is)([^,;:.!?]{0,240})\b(?:in|under|within|using)\s*$")
+# Only list separators between the end of one HS list and the next "HS" marker:
+# "HS 100610, HS 100620 and HS 100630" is one list.
+_CHAIN_GAP_RE = re.compile(r"(?i)\s*(?:(?:,|;|&)\s*(?:(?:and|or)\b\s*)?|(?:and|or)\b\s*)")
 
 WRAPPER_WORDS = {
     "PRODUCT", "PRODUCTS", "GOODS", "ITEM", "ITEMS", "ELECTRONIC", "ELECTRONICS",
@@ -382,6 +385,7 @@ def _scan_explicit_items(raw: str) -> List[Dict[str, Any]]:
         return any(a < e and b > s for s, e in consumed)
 
     # (1) "HS ..." marker lists, with optional "(label)" after each code group
+    prev_list: Optional[Tuple[int, int]] = None     # (list_id, end) of the last marker list
     for marker in _MARKER_RE.finditer(raw):
         if taken(marker.start(), marker.end()):
             continue
@@ -389,6 +393,11 @@ def _scan_explicit_items(raw: str) -> List[Dict[str, Any]]:
         exact = bool(marker.group("exact"))
         first = True
         list_id = marker.start()
+        # "HS 100610, HS 100620": a marker right after another list, with only a
+        # separator between them, continues that list (same product link).
+        chained = bool(prev_list and _CHAIN_GAP_RE.fullmatch(raw, prev_list[1], marker.start()))
+        if chained:
+            list_id = prev_list[0]
         while True:
             g = _CODE_GROUP_RE.match(raw, pos)
             if not g:
@@ -414,6 +423,7 @@ def _scan_explicit_items(raw: str) -> List[Dict[str, Any]]:
                 break
             pos = sep.end()
         consumed.append((marker.start(), pos))
+        prev_list = (list_id, pos)
 
     # (2) bare digits in brackets after a product: "bananas (080390110000)"
     for m in _BARE_PAREN_RE.finditer(raw):
@@ -551,6 +561,10 @@ def parse_explicit_hs(raw: str, product_terms: List[str], normalize_key: Callabl
             if scoped:
                 for t in scoped:
                     link(t, it["codes"], "shared_scope")
+                # the rest of this HS list ("under HS 100610, 100620 and 100630")
+                # belongs to the same product(s)
+                if it.get("list_id") is not None:
+                    list_terms[it["list_id"]] = scoped
                 continue
         unlinked_items.append(it)
 
@@ -567,17 +581,24 @@ def parse_explicit_hs(raw: str, product_terms: List[str], normalize_key: Callabl
         else:
             no_code_terms.append(t)
 
-    # single product + codes anywhere: the codes are that product's
-    if pool and len(terms) == 1 and no_code_terms:
-        link(no_code_terms[0], pool, "single_product")
+    product_terms_real = [t for t in terms if t not in wrappers]
+
+    # single product + codes anywhere: the codes are that product's, even when the
+    # product already has codes of its own ("rice HS 100610 ... HS 100620").
+    if pool and len(product_terms_real) == 1:
+        link(product_terms_real[0], pool, "single_product")
         no_code_terms, pool = [], []
 
+    # several products + codes nobody claims: every product gets them.
     shared: Dict[str, List[str]] = {}
     hs_only: List[str] = []
     if pool:
-        if no_code_terms:
-            for t in no_code_terms:
-                shared[normalize_key(t)] = list(pool)
+        if product_terms_real:
+            for t in product_terms_real:
+                if normalize_key(t) in links:
+                    link(t, pool, "unclaimed_shared")
+                else:
+                    shared[normalize_key(t)] = list(pool)
         else:
             hs_only = list(pool)
 

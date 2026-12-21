@@ -13,7 +13,6 @@ from summarizer.web_search import web_search, as_context
 from summarizer.memory_answer import answer_from_memory
 from summarizer.clarify import options_from, answers_question, rejection_message
 from summarizer.answer_recall import summarise_answers, capture
-from summarizer.hs_scope_recall import answer_hs_scope_recall
 from summarizer.captured_response_memory import compact_captured_responses
 from trade_decision.trade_decision_orchestrator import attach_trade_decisions
 from trade_decision.trade_mini_connector import execute_trade_parent
@@ -1191,22 +1190,9 @@ def begin_session(old_session_memory: str = "", user_product_info: str = "",
 
             else:
 
-                # ---- deterministic HS-scope recall ----
+                # Every typed question goes to the Analyzer; HS-scope recall
+                # ("which HS did you use?") is handled there as ANSWER_RECALL.
                 state["memory"]["hs_cache"] = ENGINE.hs_cache(sid)
-                hs_recall = answer_hs_scope_recall(
-                    text,
-                    current_scope=ENGINE.current_scope(sid),
-                    hs_cache=state["memory"].get("hs_cache") or {},
-                    recent_questions=append_queries,
-                    captured_responses=answers,
-                )
-                if hs_recall is not None:
-                    answer = hs_recall
-                    print(f"\n{answer}\n")
-                    history.append({"role": "USER", "content": text})
-                    history.append({"role": "EXIRA", "content": answer})
-                    history = history[-HISTORY_LIMIT:]
-                    continue
 
                 # ---- resolve, then split, tag and walk ----
 
