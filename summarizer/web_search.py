@@ -24,6 +24,7 @@ the wider market.
 
 import json
 import os
+import re
 
 import requests
 from dotenv import load_dotenv
@@ -36,6 +37,50 @@ MAX_TOKENS = int(os.getenv("WEB_MAX_TOKENS", "2000"))
 TIMEOUT = int(os.getenv("WEB_TIMEOUT", "120"))
 MAX_CITATIONS = int(os.getenv("WEB_MAX_CITATIONS", "6"))
 PRINT_WEB = (os.getenv("PRINT_WEB", "1") or "").strip() not in {"0", "false", "False", ""}
+
+
+_CONCEPT_MARKER_RE = re.compile(
+    r'(?i)^\s*explain\s+the\s+trade/business\s+concept\s+["\']?([^"\'.!?]+)["\']?\s+in\s+plain\s+language[.!?]?\s*$'
+)
+
+_CONCEPT_DIRECT_RE = re.compile(
+    r"(?i)^\s*(?:(?:by\s+the\s+way|btw|okay|ok|so|well|generally|in\s+general)\s*[,\-:]?\s*)*"
+    r"(?:what\s+is|what's|define|explain|what\s+does\s+.+?\s+mean|meaning\s+of)\b"
+)
+
+
+def _is_concept_definition_query(query: str) -> bool:
+    text = re.sub(r"\s+", " ", (query or "").strip())
+    if _CONCEPT_MARKER_RE.match(text):
+        return True
+    # Direct fallback is intentionally conservative: only short definition-like
+    # questions qualify. Scoped/current questions remain normal web research.
+    if not _CONCEPT_DIRECT_RE.match(text):
+        return False
+    if len(text.split()) > 12:
+        return False
+    scoped_markers = re.compile(
+        r"(?i)\b(?:current|latest|today|202\d|19\d\d|20\d\d|hs\s*\d|in\s+(?:india|usa|united\s+states|vietnam|china|europe|uk|uae)|"
+        r"of\s+[a-z0-9].+|for\s+[a-z0-9].+)\b"
+    )
+    return not bool(scoped_markers.search(text))
+
+
+CONCEPT_SYSTEM_PROMPT = """You explain trade and business-analysis concepts in plain language.
+
+The user is asking for the meaning of a concept, NOT for current market conditions,
+NOT for what is currently trending, and NOT for an analysis of their company.
+
+RULES
+- Answer only the definition/explanation requested.
+- Do not infer a product, country, industry, company, market, date or current event.
+- Do not use the user's company profile even if one exists.
+- Do not turn a concept such as "trend" into a live market-trend report.
+- Keep the answer concise, clear and useful to a business user: usually 2-6 sentences.
+- A tiny generic trade example is allowed if it helps explain the concept, but do not
+  introduce current figures, forecasts, rankings, sources or market claims unless the
+  user explicitly asked for them.
+"""
 
 
 SYSTEM_PROMPT = """You are a trade research assistant for an import-export business.
@@ -142,6 +187,19 @@ WHAT NOT TO DO
 - Do not repeat the question back before answering."""
 
 def _payload(query: str, memory: dict) -> dict:
+    if _is_concept_definition_query(query):
+        # Definition questions are deliberately isolated from company/session context.
+        # This prevents "what is trend?" becoming "what is trending in your market?".
+        return {
+            "model": MODEL,
+            "temperature": 0,
+            "max_tokens": min(MAX_TOKENS, 500),
+            "messages": [
+                {"role": "system", "content": CONCEPT_SYSTEM_PROMPT},
+                {"role": "user", "content": query.strip()},
+            ],
+        }
+
     profile = ""
     if memory:
         profile = json.dumps(memory, ensure_ascii=False, default=str)[:3000]

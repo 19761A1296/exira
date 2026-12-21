@@ -26,6 +26,7 @@ import requests
 from dotenv import load_dotenv
 
 from summarizer.connector import ANSWER_CHARS
+from summarizer.captured_response_memory import hs_scopes_from_trace
 
 load_dotenv()
 
@@ -53,12 +54,19 @@ RULES
 - Do not mention that this is a summary, do not say "previously" or "as I said".
   Just give the condensed answer.
 - If the answer was itself short, return it almost unchanged rather than padding.
+- If they ask which HS code(s) or HS scope that answer used, answer that directly
+  in one or two sentences from HS SCOPE USED (and any codes the answer itself
+  names). If HS SCOPE USED says "not recorded" and the answer names no HS code,
+  say the HS scope for that answer was not recorded. Never guess a code.
 
 WHAT THEY ASKED FOR
 {request}
 
 THE QUESTION THAT WAS ANSWERED
 {question}
+
+HS SCOPE USED
+{hs_scope}
 
 THE ANSWER
 {answer}
@@ -83,6 +91,9 @@ RULES
   options were Y".
 - Note anything that came back empty, in one short clause, so the user knows it
   was asked and not answered.
+- If they ask which HS code(s) were used, answer from the HS SCOPE USED lines
+  (and codes named in the answers), per question. Where it says "not recorded"
+  and the answer names no code, say so. Never guess a code.
 - Plain prose, a short paragraph per topic. No headings, no bullet points, no
   markdown, no numbering.
 - Do not mention sub-questions, routes, sources or any process.
@@ -126,6 +137,22 @@ def _chat(prompt: str) -> str:
     return content
 
 
+def _hs_scope_text(item: dict) -> str:
+    """HS scope the engine actually used for one captured answer (from its trace)."""
+    try:
+        scopes = hs_scopes_from_trace(item.get("trace") if isinstance(item, dict) else None)
+    except Exception:
+        scopes = []
+    parts = []
+    for s in scopes:
+        codes = ", ".join(s.get("hs_codes") or [])
+        if not codes:
+            continue
+        product = str(s.get("product") or "").strip()
+        parts.append(f"{product}: HS {codes}" if product else f"HS {codes}")
+    return "; ".join(parts) if parts else "not recorded"
+
+
 def _session_block(answers: list) -> str:
     """Every stored answer, labelled with the question that produced it."""
     parts = []
@@ -134,7 +161,9 @@ def _session_block(answers: list) -> str:
         answer = str(item.get("answer") or "").strip()[:RE_ANSWER_CHARS]
         if not answer:
             continue
-        parts.append(f"{i}. THEY ASKED: {question}\n   THEY WERE TOLD: {answer}")
+        parts.append(f"{i}. THEY ASKED: {question}\n"
+                     f"   HS SCOPE USED: {_hs_scope_text(item)}\n"
+                     f"   THEY WERE TOLD: {answer}")
     return "\n\n".join(parts)
 
 
@@ -164,6 +193,7 @@ def summarise_answers(request: str, answers: list, scope: str = "last") -> str:
             prompt = PROMPT_LAST.format(
                 request=request,
                 question=str(last.get("question") or "(not recorded)").strip(),
+                hs_scope=_hs_scope_text(last),
                 answer=str(last.get("answer") or "").strip()[:RE_ANSWER_CHARS],
             )
 
@@ -184,14 +214,17 @@ def summarise_answers(request: str, answers: list, scope: str = "last") -> str:
 
 
 def capture(answers: list, question: str, answer: str,
-            limit: int = MAX_ANSWERS) -> list:
-    """Append one answered turn, keeping the newest `limit`. Returns the list."""
+            limit: int = MAX_ANSWERS, trace: dict | None = None) -> list:
+    """Append one answered turn, preserving its compact/full trace for recall."""
     question = (question or "").strip()
     answer = (answer or "").strip()
     if not answer:
         return answers
 
-    answers.append({"question": question, "answer": answer})
+    item = {"question": question, "answer": answer}
+    if isinstance(trace, dict) and trace:
+        item["trace"] = trace
+    answers.append(item)
     if len(answers) > limit:
         del answers[:len(answers) - limit]
     return answers

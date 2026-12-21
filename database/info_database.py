@@ -1,13 +1,13 @@
-"""info_database.py — SQLite storage for users, companies, sessions and answers.
+"""info_database.py — storage for users, companies, sessions and answers.
 
     users      one row per person
-      └─ companies   up to 5 per user      slot 1..5    the company card
+      └─ companies   1 per new user (older users: up to 5)   the company card
            ├─ onboarding_reports   exactly one per company, written once
            └─ sessions   up to 10 per company  slot 1..10   summary, persona, scope
                 └─ answers   newest 20 per session         question + answer
 
 Ids and slots are different things on purpose:
-  company_id / session_id   autoincrement, globally unique, used as foreign keys
+  company_id / session_id   auto-generated, globally unique, used as foreign keys
   slot                      1..5 and 1..10, restarts per parent, what the user sees
 
 So "c1-s3" means company slot 1, session slot 3 — the row ids behind it might be
@@ -16,18 +16,39 @@ disturbing anything that referenced the old company_id.
 
 Caps are enforced by UNIQUE (user_id, slot) and UNIQUE (company_id, slot), so a
 bug cannot create a sixth company or an eleventh session even under a race.
+On Postgres the parent row is also locked while a slot is picked, so two
+simultaneous "new session" clicks get different slots instead of one failing.
 
-This is a fresh store in exims_2.db. The old exims.db is left untouched.
+Backend is chosen once at import:
+    DATABASE_URL set   -> PostgreSQL, through a connection pool  (production)
+    DATABASE_URL unset -> SQLite file database/exira.db           (local POC)
+
+The public functions are identical for both, so callers don't change.
+
+Env:
+    DATABASE_URL     postgresql://user:password@host:5432/dbname
+                     (URL-encode special characters in the password, e.g. @ -> %40)
+    DB_POOL_MIN      connections kept open, default 1
+    DB_POOL_MAX      most connections at once, default 10
 """
 
 import json
+import os
 import sqlite3
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-DB_NAME = Path(__file__).parent / "exira.db"
+from dotenv import load_dotenv
 
-MAX_COMPANIES = 5
+load_dotenv()
+
+DB_NAME = Path(__file__).parent / "exira.db"
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+IS_PG = bool(DATABASE_URL)
+
+MAX_COMPANIES = 5               # hard ceiling (slot 1..5); older users keep this
+NEW_USER_MAX_COMPANIES = 1      # users created from now on get exactly one company
 MAX_SESSIONS = 10
 MAX_ANSWERS = 20
 
@@ -57,11 +78,71 @@ def _from_text(value):
         return value
 
 
+# ───────────────────────── connections ─────────────────────────
+
+if IS_PG:
+    import psycopg
+    from psycopg.rows import dict_row
+    from psycopg_pool import ConnectionPool
+
+    _POOL = ConnectionPool(
+        DATABASE_URL,
+        min_size=int(os.getenv("DB_POOL_MIN", "1")),
+        max_size=int(os.getenv("DB_POOL_MAX", "10")),
+        kwargs={"row_factory": dict_row},
+        check=ConnectionPool.check_connection,      # drop dead connections
+        open=True,
+    )
+    import atexit
+    atexit.register(_POOL.close)   
+    _INTEGRITY_ERRORS = (sqlite3.IntegrityError, psycopg.IntegrityError)
+    print("[info_database] using PostgreSQL")
+else:
+    _POOL = None
+    _INTEGRITY_ERRORS = (sqlite3.IntegrityError,)
+    print(f"[info_database] DATABASE_URL not set: using SQLite ({DB_NAME.name})")
+
+
+class _Conn:
+    """Same calls for both backends: SQL is written with ? placeholders."""
+
+    def __init__(self, raw):
+        self.raw = raw
+
+    def execute(self, sql, params=()):
+        if IS_PG:
+            sql = sql.replace("?", "%s")
+        return self.raw.execute(sql, params)
+
+    def rollback(self):
+        self.raw.rollback()
+
+
+@contextmanager
 def get_conn():
-    conn = sqlite3.connect(DB_NAME)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON")      # per connection, not per database
-    return conn
+    """One transaction: commits on success, rolls back on error."""
+    if IS_PG:
+        with _POOL.connection() as raw:      # commit / rollback handled by the pool
+            yield _Conn(raw)
+        return
+
+    raw = sqlite3.connect(DB_NAME, timeout=30)
+    raw.row_factory = sqlite3.Row
+    raw.execute("PRAGMA foreign_keys = ON")      # per connection, not per database
+    try:
+        yield _Conn(raw)
+        raw.commit()
+    except Exception:
+        raw.rollback()
+        raise
+    finally:
+        raw.close()
+
+
+def _lock_parent(conn, table, key_col, key):
+    """Postgres: hold the parent row so concurrent slot picks queue up."""
+    if IS_PG:
+        conn.execute(f"SELECT 1 FROM {table} WHERE {key_col} = ? FOR UPDATE", (key,))
 
 
 def _next_slot(conn, table, parent_col, parent_id, cap):
@@ -77,16 +158,25 @@ def _next_slot(conn, table, parent_col, parent_id, cap):
 
 
 # ───────────────────────── schema ─────────────────────────
+#
+# Timestamps stay as ISO-8601 text on both backends, so values read back
+# are the same strings the app already handles.
+
+_ID_SQLITE = "INTEGER PRIMARY KEY AUTOINCREMENT"
+_ID_PG = "BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY"
+_FK_INT_SQLITE = "INTEGER"
+_FK_INT_PG = "BIGINT"
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
-    user_id      TEXT PRIMARY KEY,
-    created_at   TEXT NOT NULL,
-    last_seen_at TEXT
+    user_id       TEXT PRIMARY KEY,
+    created_at    TEXT NOT NULL,
+    last_seen_at  TEXT,
+    max_companies INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS companies (
-    company_id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    company_id        {ID},
     user_id           TEXT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
     slot              INTEGER NOT NULL CHECK (slot BETWEEN 1 AND 5),
     company_name      TEXT NOT NULL,
@@ -99,14 +189,15 @@ CREATE TABLE IF NOT EXISTS companies (
 );
 
 CREATE TABLE IF NOT EXISTS sessions (
-    session_id      INTEGER PRIMARY KEY AUTOINCREMENT,
-    company_id      INTEGER NOT NULL REFERENCES companies(company_id) ON DELETE CASCADE,
+    session_id      {ID},
+    company_id      {FK} NOT NULL REFERENCES companies(company_id) ON DELETE CASCADE,
     slot            INTEGER NOT NULL CHECK (slot BETWEEN 1 AND 10),
     label           TEXT,
     session_summary TEXT,
     persona         TEXT,
     scope_label     TEXT,
     hs_code         TEXT,
+    engine_sid      TEXT,
     created_at      TEXT NOT NULL,
     last_used_at    TEXT,
     ended_at        TEXT,
@@ -114,16 +205,17 @@ CREATE TABLE IF NOT EXISTS sessions (
 );
 
 CREATE TABLE IF NOT EXISTS onboarding_reports (
-    company_id INTEGER PRIMARY KEY REFERENCES companies(company_id) ON DELETE CASCADE,
+    company_id {FK} PRIMARY KEY REFERENCES companies(company_id) ON DELETE CASCADE,
     report     TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS answers (
-    answer_id   INTEGER PRIMARY KEY AUTOINCREMENT,
-    session_id  INTEGER NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+    answer_id   {ID},
+    session_id  {FK} NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
     question    TEXT,
     answer      TEXT NOT NULL,
+    trace       TEXT,
     created_at  TEXT NOT NULL
 );
 
@@ -133,10 +225,42 @@ CREATE INDEX IF NOT EXISTS idx_answers_session ON answers(session_id, answer_id)
 """
 
 
+def _schema() -> str:
+    if IS_PG:
+        return SCHEMA.replace("{ID}", _ID_PG).replace("{FK}", _FK_INT_PG)
+    return SCHEMA.replace("{ID}", _ID_SQLITE).replace("{FK}", _FK_INT_SQLITE)
+
+
 def init_db():
     """Create the tables if missing. Safe to call on every start."""
     with get_conn() as conn:
-        conn.executescript(SCHEMA)
+        for statement in _schema().split(";"):
+            if statement.strip():
+                conn.execute(statement)
+        _migrate(conn)
+
+
+def _columns(conn, table) -> set:
+    if IS_PG:
+        rows = conn.execute(
+            "SELECT column_name AS name FROM information_schema.columns"
+            " WHERE table_schema = current_schema() AND table_name = ?", (table,))
+    else:
+        rows = conn.execute(f"PRAGMA table_info({table})")
+    return {r["name"] for r in rows.fetchall()}
+
+
+def _migrate(conn):
+    """Add columns that older databases are missing. Safe to re-run."""
+    if "engine_sid" not in _columns(conn, "sessions"):
+        conn.execute("ALTER TABLE sessions ADD COLUMN engine_sid TEXT")
+    if "trace" not in _columns(conn, "answers"):
+        conn.execute("ALTER TABLE answers ADD COLUMN trace TEXT")
+    if "max_companies" not in _columns(conn, "users"):
+        # users that exist before this change keep the old limit of 5
+        conn.execute("ALTER TABLE users ADD COLUMN max_companies INTEGER")
+        conn.execute("UPDATE users SET max_companies = ? WHERE max_companies IS NULL",
+                     (MAX_COMPANIES,))
 
 
 # ───────────────────────── users ─────────────────────────
@@ -154,8 +278,9 @@ def ensure_user(user_id) -> str:
     user_id = str(user_id)
     with get_conn() as conn:
         conn.execute(
-            "INSERT OR IGNORE INTO users (user_id, created_at) VALUES (?, ?)",
-            (user_id, _now()))
+            "INSERT INTO users (user_id, created_at, max_companies) VALUES (?, ?, ?)"
+            " ON CONFLICT DO NOTHING",
+            (user_id, _now(), NEW_USER_MAX_COMPANIES))
         conn.execute(
             "UPDATE users SET last_seen_at = ? WHERE user_id = ?",
             (_now(), user_id))
@@ -174,38 +299,64 @@ def delete_user(user_id) -> bool:
     """Removes the user and, by cascade, every company, session and answer."""
     with get_conn() as conn:
         cur = conn.execute("DELETE FROM users WHERE user_id = ?", (str(user_id),))
-    return cur.rowcount > 0
+        return cur.rowcount > 0
 
 
 # ───────────────────────── companies ─────────────────────────
 
+def _company_limit(conn, user_id) -> int:
+    row = conn.execute(
+        "SELECT max_companies FROM users WHERE user_id = ?", (str(user_id),)
+    ).fetchone()
+    if row is None:
+        return NEW_USER_MAX_COMPANIES          # not created yet -> will be a new user
+    if row["max_companies"] is None:
+        return MAX_COMPANIES                   # older row without the column filled
+    return max(0, min(int(row["max_companies"]), MAX_COMPANIES))
+
+
+def company_limit(user_id) -> int:
+    """How many companies this user may have: 1 for new users, 5 for older ones."""
+    with get_conn() as conn:
+        return _company_limit(conn, user_id)
+
+
+def company_is_fixed(user_id) -> bool:
+    """One-company users: their company is set at onboarding and can't be deleted."""
+    return company_limit(user_id) <= 1
+
+
 def create_company(user_id, company_name, company_profile="",
                    onboarding_report="") -> int | None:
-    """New company in the lowest free slot. None when the user has 5 already."""
+    """New company in the lowest free slot. None when the user's limit is reached."""
     user_id = ensure_user(user_id)
     now = _now()
 
     with get_conn() as conn:
-        slot = _next_slot(conn, "companies", "user_id", user_id, MAX_COMPANIES)
+        _lock_parent(conn, "users", "user_id", user_id)
+        limit = _company_limit(conn, user_id)
+        slot = _next_slot(conn, "companies", "user_id", user_id, limit)
         if slot is None:
             return None
 
         try:
-            cur = conn.execute(
+            row = conn.execute(
                 "INSERT INTO companies (user_id, slot, company_name, company_profile,"
-                " created_at, last_used_at) VALUES (?,?,?,?,?,?)",
+                " created_at, last_used_at) VALUES (?,?,?,?,?,?)"
+                " RETURNING company_id",
                 (user_id, slot, str(company_name), _to_text(company_profile),
-                 now, now))
-        except sqlite3.IntegrityError:
+                 now, now)).fetchone()
+        except _INTEGRITY_ERRORS:
+            conn.rollback()
             return None                 # same company name for this user
 
-        company_id = cur.lastrowid
+        company_id = row["company_id"]
 
         if onboarding_report:
             # written once, at onboarding, and never touched again
             conn.execute(
-                "INSERT OR IGNORE INTO onboarding_reports"
-                " (company_id, report, created_at) VALUES (?,?,?)",
+                "INSERT INTO onboarding_reports (company_id, report, created_at)"
+                " VALUES (?,?,?) ON CONFLICT DO NOTHING",
                 (company_id, _to_text(onboarding_report), now))
 
         return company_id
@@ -264,7 +415,7 @@ def update_company_profile(company_id, company_profile) -> bool:
             "UPDATE companies SET company_profile = ?, last_used_at = ?"
             " WHERE company_id = ?",
             (_to_text(company_profile), _now(), company_id))
-    return cur.rowcount > 0
+        return cur.rowcount > 0
 
 
 def touch_company(company_id) -> None:
@@ -277,7 +428,7 @@ def delete_company(company_id) -> bool:
     """Frees the slot, and cascades to its sessions and answers."""
     with get_conn() as conn:
         cur = conn.execute("DELETE FROM companies WHERE company_id = ?", (company_id,))
-    return cur.rowcount > 0
+        return cur.rowcount > 0
 
 
 def save_onboarding_report(company_id, report) -> bool:
@@ -286,10 +437,10 @@ def save_onboarding_report(company_id, report) -> bool:
         return False
     with get_conn() as conn:
         cur = conn.execute(
-            "INSERT OR IGNORE INTO onboarding_reports (company_id, report, created_at)"
-            " VALUES (?,?,?)",
+            "INSERT INTO onboarding_reports (company_id, report, created_at)"
+            " VALUES (?,?,?) ON CONFLICT DO NOTHING",
             (company_id, _to_text(report), _now()))
-    return cur.rowcount > 0
+        return cur.rowcount > 0
 
 
 def get_onboarding_report(company_id):
@@ -307,7 +458,8 @@ def company_slots_free(user_id) -> int:
         row = conn.execute(
             "SELECT COUNT(*) AS n FROM companies WHERE user_id = ?", (str(user_id),)
         ).fetchone()
-    return MAX_COMPANIES - row["n"]
+        limit = _company_limit(conn, user_id)
+    return max(0, limit - row["n"])
 
 
 # ───────────────────────── sessions ─────────────────────────
@@ -316,18 +468,20 @@ def create_session(company_id, label="", scope_label="", hs_code="") -> int | No
     """New session in the lowest free slot. None when the company has 10 already."""
     now = _now()
     with get_conn() as conn:
+        _lock_parent(conn, "companies", "company_id", company_id)
         slot = _next_slot(conn, "sessions", "company_id", company_id, MAX_SESSIONS)
         if slot is None:
             return None
 
-        cur = conn.execute(
+        row = conn.execute(
             "INSERT INTO sessions (company_id, slot, label, scope_label, hs_code,"
-            " created_at, last_used_at) VALUES (?,?,?,?,?,?,?)",
+            " created_at, last_used_at) VALUES (?,?,?,?,?,?,?)"
+            " RETURNING session_id",
             (company_id, slot, label or f"s{slot}",
-             scope_label or None, hs_code or None, now, now))
+             scope_label or None, hs_code or None, now, now)).fetchone()
         conn.execute("UPDATE companies SET last_used_at = ? WHERE company_id = ?",
                      (now, company_id))
-        return cur.lastrowid
+        return row["session_id"]
 
 
 def list_sessions(company_id) -> list:
@@ -379,6 +533,7 @@ def get_session(session_id) -> dict | None:
         "persona": _from_text(row["persona"]),
         "scope_label": row["scope_label"],
         "hs_code": row["hs_code"],
+        "engine_sid": row["engine_sid"],
         "created_at": row["created_at"],
         "last_used_at": row["last_used_at"],
         "ended_at": row["ended_at"],
@@ -387,7 +542,7 @@ def get_session(session_id) -> dict | None:
 
 def save_session(session_id, session_summary=None, persona=None,
                  scope_label=None, hs_code=None, label=None,
-                 ended: bool = False) -> bool:
+                 engine_sid=None, ended: bool = False) -> bool:
     """Update whichever fields are given. None means leave that column alone."""
     sets, values = [], []
 
@@ -395,7 +550,8 @@ def save_session(session_id, session_summary=None, persona=None,
                           ("persona", persona),
                           ("scope_label", scope_label),
                           ("hs_code", hs_code),
-                          ("label", label)):
+                          ("label", label),
+                          ("engine_sid", engine_sid)):
         if value is not None:
             sets.append(f"{column} = ?")
             values.append(_to_text(value))
@@ -412,11 +568,12 @@ def save_session(session_id, session_summary=None, persona=None,
     with get_conn() as conn:
         cur = conn.execute(
             f"UPDATE sessions SET {', '.join(sets)} WHERE session_id = ?", values)
+        updated = cur.rowcount > 0
         conn.execute(
             "UPDATE companies SET last_used_at = ? WHERE company_id ="
             " (SELECT company_id FROM sessions WHERE session_id = ?)",
             (_now(), session_id))
-    return cur.rowcount > 0
+    return updated
 
 
 def get_session_summary(session_id):
@@ -434,7 +591,7 @@ def save_persona(session_id, persona) -> bool:
         cur = conn.execute(
             "UPDATE sessions SET persona = ?, last_used_at = ? WHERE session_id = ?",
             (_to_text(persona), _now(), session_id))
-    return cur.rowcount > 0
+        return cur.rowcount > 0
 
 
 def touch_session(session_id) -> None:
@@ -447,7 +604,7 @@ def delete_session(session_id) -> bool:
     """Frees the slot, and cascades to its answers."""
     with get_conn() as conn:
         cur = conn.execute("DELETE FROM sessions WHERE session_id = ?", (session_id,))
-    return cur.rowcount > 0
+        return cur.rowcount > 0
 
 
 def session_slots_free(company_id) -> int:
@@ -460,17 +617,31 @@ def session_slots_free(company_id) -> int:
 
 # ───────────────────────── answers ─────────────────────────
 
-def save_answer(session_id, question, answer, keep: int = MAX_ANSWERS) -> bool:
-    """Append one answered turn and trim to the newest `keep`. Empty answers skip."""
+MAX_TRACE_ROWS = 300   # rows kept per chart so the DB stays small
+
+
+def _slim_trace(obj):
+    """Copy of the trace with long row lists cut to MAX_TRACE_ROWS."""
+    if isinstance(obj, dict):
+        return {k: (v[:MAX_TRACE_ROWS] if k == "rows" and isinstance(v, list) else _slim_trace(v))
+                for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_slim_trace(v) for v in obj]
+    return obj
+
+
+def save_answer(session_id, question, answer, keep: int = MAX_ANSWERS, trace=None) -> bool:
+    """Append one answered turn (with its trace) and trim to the newest `keep`. Empty answers skip."""
     answer = (answer or "").strip()
     if not answer:
         return False
+    trace_json = json.dumps(_slim_trace(trace), default=str) if trace else None
 
     with get_conn() as conn:
         conn.execute(
-            "INSERT INTO answers (session_id, question, answer, created_at)"
-            " VALUES (?,?,?,?)",
-            (session_id, (question or "").strip(), answer, _now()))
+            "INSERT INTO answers (session_id, question, answer, trace, created_at)"
+            " VALUES (?,?,?,?,?)",
+            (session_id, (question or "").strip(), answer, trace_json, _now()))
         conn.execute(
             "DELETE FROM answers WHERE session_id = ? AND answer_id NOT IN"
             " (SELECT answer_id FROM answers WHERE session_id = ?"
@@ -485,20 +656,21 @@ def get_answers(session_id, limit: int = MAX_ANSWERS) -> list:
     """Oldest first, so the chat window rebuilds in order."""
     with get_conn() as conn:
         rows = conn.execute(
-            "SELECT question, answer, created_at FROM answers"
+            "SELECT question, answer, trace, created_at FROM answers"
             " WHERE session_id = ? ORDER BY answer_id DESC LIMIT ?",
             (session_id, limit)
         ).fetchall()
 
     return [{"question": r["question"] or "",
              "answer": r["answer"],
+             "trace": json.loads(r["trace"]) if r["trace"] else None,
              "created_at": r["created_at"]} for r in reversed(rows)]
 
 
 def clear_answers(session_id) -> int:
     with get_conn() as conn:
         cur = conn.execute("DELETE FROM answers WHERE session_id = ?", (session_id,))
-    return cur.rowcount
+        return cur.rowcount
 
 
 # ───────────────────────── run directly ─────────────────────────

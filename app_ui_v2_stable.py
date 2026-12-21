@@ -12,6 +12,7 @@
 # -> approve each field -> resolve again -> build profile, with 3 attempts.
 
 import json
+import time
 import re
 import html
 
@@ -30,13 +31,21 @@ except Exception:
     PLOTLY_AVAILABLE = False
 
 from engine_adapter import ENGINE, HS2_DOMAIN_MAP
+from charts.exira_charts import build_figure, apply_theme, PLOTLY_CONFIG
 from hs_memory import collect_hs_from_memory
 
 from database import info_database as db
 from database.snowflake_db import companies_list, build_query, run_query
 from extraction.extracting_urls import get_company_information_links
 from reporting.report_generator import init_report, update_report, log_report
-from persona.tweaked_exira import build_and_save_persona, load_persona, persona_to_text
+from persona.tweaked_exira import (
+    build_and_save_persona,
+    load_persona,
+    persona_to_text,
+    save_persona,
+    update_persona_after_turn,
+)
+import question_runner as qr
 from summarizer.session_summarizer import query_summary, session_summary
 from summarizer.classifier import classify_query, tag_flow
 from summarizer.question_flow_builder import build_flow
@@ -48,6 +57,20 @@ from summarizer.user_summary import build_user_summary
 from summarizer.user_summary_aggregate import aggregate
 from summarizer.clarify import options_from, answers_question, rejection_message
 from summarizer.answer_recall import summarise_answers, capture, preview
+from summarizer.captured_response_memory import compact_captured_responses, stamp_execution_context
+from trade_decision.trade_decision_orchestrator import attach_trade_decisions
+from trade_decision.trade_mini_connector import execute_trade_parent
+from trade_decision.thinking.thinking_master import run as thinking_run
+from trade_decision import comtrade as COMTRADE
+import hs_layer as HS
+from currency.currency_resolver import (
+    resolve_currency_context,
+    resolve_request_currency_context,
+    rewrite_query_to_usd,
+    convert_engine_response_for_user,
+    convert_result_for_user,
+    currency_trace,
+)
 
 MAX_SESSION_QUERIES = 5
 MAX_ATTEMPTS = 3
@@ -82,19 +105,23 @@ st.markdown(
     """
 <style>
 :root {
-  --ex-bg: #07111f;
-  --ex-bg2: #0b1727;
-  --ex-panel: #0f1d2c;
-  --ex-panel2: #13263b;
-  --ex-panel3: #0b1828;
-  --ex-border: rgba(148, 163, 184, 0.20);
-  --ex-primary: #5b8cff;
-  --ex-cyan: #22d3ee;
-  --ex-purple: #8b5cf6;
+  --ex-bg: #020303;
+  --ex-bg2: #0a0a0b;
+  --ex-panel: #101010;
+  --ex-panel2: #161616;
+  --ex-panel3: #0d0e12;
+  --ex-border: rgba(255, 255, 255, 0.09);
+  --ex-border-strong: rgba(255, 255, 255, 0.16);
+  --ex-primary: #6FE2FF;
+  --ex-cyan: #6FE2FF;
+  --ex-purple: #D8D3FF;
+  --ex-peach: #FFBA6A;
   --ex-green: #22c55e;
-  --ex-text: #f8fafc;
-  --ex-text2: #dce7f5;
-  --ex-muted: #94a3b8;
+  --ex-text: #F3F4F6;
+  --ex-text2: rgba(255, 255, 255, 0.72);
+  --ex-muted: rgba(255, 255, 255, 0.5);
+  --ex-grad: linear-gradient(90deg,#FFBA6A,#D8D3FF 55%,#6FE2FF);
+  --ex-on-grad: #0A0B0E;
 }
 
 html, body, [class*="css"] {
@@ -103,15 +130,16 @@ html, body, [class*="css"] {
 
 .stApp {
   background:
-    radial-gradient(circle at 78% 0%, rgba(91,140,255,.12), transparent 28%),
-    radial-gradient(circle at 12% 8%, rgba(34,211,238,.06), transparent 24%),
-    linear-gradient(180deg, #07111f 0%, #091321 46%, #07111f 100%) !important;
+    radial-gradient(circle at 82% 0%, rgba(111,226,255,.07), transparent 30%),
+    radial-gradient(circle at 10% 4%, rgba(255,186,106,.05), transparent 26%),
+    radial-gradient(circle at 50% 100%, rgba(216,211,255,.04), transparent 40%),
+    #020303 !important;
   color: var(--ex-text) !important;
 }
 
 [data-testid="stHeader"] {
-  background: #07111f !important;
-  border-bottom: 1px solid rgba(148,163,184,.08) !important;
+  background: #020303 !important;
+  border-bottom: 1px solid rgba(255,255,255,.06) !important;
   backdrop-filter: blur(14px);
 }
 
@@ -125,35 +153,35 @@ html, body, [class*="css"] {
 
 /* ---------- sidebar ---------- */
 [data-testid="stSidebar"] {
-  background: linear-gradient(180deg, #081626 0%, #07111f 100%) !important;
+  background: #050505 !important;
   border-right: 1px solid var(--ex-border) !important;
 }
 [data-testid="stSidebar"] > div:first-child { padding-top: 1rem !important; }
 [data-testid="stSidebar"] p,
 [data-testid="stSidebar"] span,
 [data-testid="stSidebar"] div,
-[data-testid="stSidebar"] label { color: #dce7f5; }
+[data-testid="stSidebar"] label { color: #E4E5E7; }
 
 .exira-brand { padding: .65rem .55rem .9rem .55rem; margin-bottom: .25rem; }
 .exira-brand-row { display:flex; align-items:center; gap:.68rem; }
 .exira-mark {
   width:38px; height:38px; border-radius:12px; display:flex; align-items:center; justify-content:center;
-  font-size:1.15rem; font-weight:800; color:#fff;
-  background:linear-gradient(135deg,#5b8cff,#22d3ee 60%,#8b5cf6);
-  box-shadow:0 10px 28px rgba(91,140,255,.30);
+  font-size:1.15rem; font-weight:800; color:#0A0B0E !important;
+  background:linear-gradient(90deg,#FFBA6A,#D8D3FF 55%,#6FE2FF);
+  box-shadow:0 10px 28px rgba(111,226,255,.18);
 }
 .exira-brand-name { color:#fff; font-size:1.12rem; font-weight:800; letter-spacing:.08em; }
-.exira-brand-sub { color:#91a2b8; font-size:.72rem; margin-top:.05rem; }
+.exira-brand-sub { color:#8E8F93; font-size:.72rem; margin-top:.05rem; }
 .exira-section-label {
-  color:#86a0bf !important; font-size:.66rem; font-weight:800; letter-spacing:.12em;
+  color:#8A8B8F !important; font-size:.66rem; font-weight:800; letter-spacing:.12em;
   text-transform:uppercase; margin:.65rem 0 .45rem 0;
 }
 .exira-mini-card {
-  border:1px solid var(--ex-border); background:#0f1d2c; border-radius:14px;
+  border:1px solid var(--ex-border); background:#101010; border-radius:14px;
   padding:.68rem .76rem; margin:.34rem 0;
 }
-.exira-mini-kicker { color:#7890ab !important; font-size:.65rem; text-transform:uppercase; letter-spacing:.08em; }
-.exira-mini-value { color:#f8fafc !important; font-size:.9rem; font-weight:700; margin-top:.12rem; overflow-wrap:anywhere; }
+.exira-mini-kicker { color:#78797D !important; font-size:.65rem; text-transform:uppercase; letter-spacing:.08em; }
+.exira-mini-value { color:#F3F4F6 !important; font-size:.9rem; font-weight:700; margin-top:.12rem; overflow-wrap:anywhere; }
 .exira-status-row { display:flex; gap:.38rem; flex-wrap:wrap; margin:.42rem 0 .72rem 0; }
 .exira-status-pill {
   border:1px solid rgba(34,197,94,.22); background:rgba(34,197,94,.09); color:#baf7ce !important;
@@ -163,7 +191,7 @@ html, body, [class*="css"] {
 /* ---------- hero ---------- */
 .exira-hero {
   border:1px solid var(--ex-border);
-  background:linear-gradient(135deg, rgba(15,31,50,.95), rgba(10,24,40,.86));
+  background:linear-gradient(180deg, rgba(255,255,255,.06), rgba(255,255,255,.025));
   border-radius:20px;
   padding:1.18rem 1.25rem 1.12rem 1.25rem;
   margin:.7rem 0 1rem 0 !important;
@@ -174,17 +202,17 @@ html, body, [class*="css"] {
 }
 .exira-hero-top { display:flex; align-items:flex-start; justify-content:space-between; gap:1rem; }
 .exira-eyebrow {
-  color:#70dff0 !important; font-size:.7rem; font-weight:800; letter-spacing:.12em;
+  color:#FFBA6A !important; font-size:.7rem; font-weight:800; letter-spacing:.12em;
   text-transform:uppercase; line-height:1.35 !important; display:block; padding-top:.08rem; margin-bottom:.18rem;
 }
-.exira-title { color:#f8fafc !important; font-size:1.58rem; font-weight:800; margin-top:0; line-height:1.24 !important; }
-.exira-subtitle { color:#b3c0d0 !important; font-size:.88rem; margin-top:.35rem; max-width:800px; line-height:1.58 !important; }
+.exira-title { color:#F3F4F6 !important; font-size:1.58rem; font-weight:800; margin-top:0; line-height:1.24 !important; }
+.exira-subtitle { color:#B8B9BC !important; font-size:.88rem; margin-top:.35rem; max-width:800px; line-height:1.58 !important; }
 .exira-scope-badge {
   display:inline-flex; align-items:center; gap:.4rem; padding:.5rem .72rem; border-radius:999px;
-  background:rgba(91,140,255,.12); border:1px solid rgba(91,140,255,.28); color:#dbe8ff !important;
+  background:rgba(111,226,255,.12); border:1px solid rgba(111,226,255,.28); color:#F3F4F6 !important;
   font-size:.76rem; line-height:1.15 !important; white-space:nowrap; flex-shrink:0; margin-top:.05rem;
 }
-.exira-dot { width:7px; height:7px; border-radius:50%; background:#22d3ee; box-shadow:0 0 12px #22d3ee; }
+.exira-dot { width:7px; height:7px; border-radius:50%; background:#6FE2FF; box-shadow:0 0 12px #6FE2FF; }
 
 /* ---------- ALL Streamlit buttons: force dark readable surface ---------- */
 .stButton > button,
@@ -192,10 +220,10 @@ button[data-testid="stBaseButton-secondary"],
 button[data-testid="stBaseButton-tertiary"],
 button[kind="secondary"],
 button[kind="tertiary"] {
-  background:#112033 !important;
-  background-color:#112033 !important;
-  color:#eef5ff !important;
-  border:1px solid rgba(148,163,184,.23) !important;
+  background:#1a1b1d !important;
+  background-color:#1a1b1d !important;
+  color:#F3F4F6 !important;
+  border:1px solid rgba(255,255,255,.16) !important;
   border-radius:12px !important;
   box-shadow:none !important;
   font-weight:600 !important;
@@ -210,7 +238,7 @@ button[data-testid="stBaseButton-secondary"] *,
 button[data-testid="stBaseButton-tertiary"] *,
 button[kind="secondary"] *,
 button[kind="tertiary"] * {
-  color:#eef5ff !important;
+  color:#F3F4F6 !important;
   background:transparent !important;
   white-space:normal !important;
   overflow:visible !important;
@@ -221,32 +249,32 @@ button[data-testid="stBaseButton-secondary"]:hover,
 button[data-testid="stBaseButton-tertiary"]:hover,
 button[kind="secondary"]:hover,
 button[kind="tertiary"]:hover {
-  background:#172c45 !important;
-  background-color:#172c45 !important;
-  border-color:rgba(91,140,255,.60) !important;
+  background:#242528 !important;
+  background-color:#242528 !important;
+  border-color:rgba(111,226,255,.60) !important;
   color:#fff !important;
 }
 button[data-testid="stBaseButton-primary"],
 button[kind="primary"],
 .stButton > button[kind="primary"] {
-  background:linear-gradient(135deg,#4f7cff,#2f9cf4 55%,#22c7d8) !important;
-  background-color:#4f7cff !important;
-  color:#fff !important;
+  background:linear-gradient(90deg,#FFBA6A,#D8D3FF 55%,#6FE2FF) !important;
+  background-color:#D8D3FF !important;
+  color:#0A0B0E !important;
   border:none !important;
-  box-shadow:0 8px 24px rgba(79,124,255,.24) !important;
+  box-shadow:0 8px 24px rgba(111,226,255,.16) !important;
 }
 button[data-testid="stBaseButton-primary"] *,
-button[kind="primary"] * { color:#fff !important; background:transparent !important; }
+button[kind="primary"] * { color:#0A0B0E !important; background:transparent !important; }
 button[data-testid="stBaseButton-primary"]:hover,
 button[kind="primary"]:hover {
   filter:brightness(1.06);
-  color:#fff !important;
+  color:#0A0B0E !important;
 }
 
 /* ---------- chat messages ---------- */
 [data-testid="stChatMessage"] {
-  background:#0f1d2c !important;
-  border:1px solid rgba(148,163,184,.20) !important;
+  background:#101010 !important;
+  border:1px solid rgba(255,255,255,.12) !important;
   border-radius:18px !important;
   padding:.82rem .95rem !important;
   margin-bottom:.72rem !important;
@@ -261,12 +289,12 @@ button[kind="primary"]:hover {
 [data-testid="stChatMessage"] h1,
 [data-testid="stChatMessage"] h2,
 [data-testid="stChatMessage"] h3,
-[data-testid="stChatMessage"] h4 { color:#f3f7fb !important; }
+[data-testid="stChatMessage"] h4 { color:#F3F4F6 !important; }
 [data-testid="stChatMessage"] p,
 [data-testid="stChatMessage"] li { line-height:1.62 !important; }
 [data-testid="stChatMessage"]:has([data-testid="chatAvatarIcon-user"]) {
-  background:#13263b !important;
-  border-color:rgba(91,140,255,.28) !important;
+  background:#161616 !important;
+  border-color:rgba(111,226,255,.28) !important;
 }
 
 /* ---------- pinned chat input: kill every default white wrapper ---------- */
@@ -279,13 +307,13 @@ button[kind="primary"]:hover {
 [data-testid="stChatFloatingInputContainer"],
 .stChatFloatingInputContainer,
 section.main > div.block-container ~ div {
-  background:#07111f !important;
-  background-color:#07111f !important;
+  background:#020303 !important;
+  background-color:#020303 !important;
   box-shadow:none !important;
   border-color:transparent !important;
 }
 [data-testid="stBottomBlockContainer"] {
-  border-top:1px solid rgba(148,163,184,.08) !important;
+  border-top:1px solid rgba(255,255,255,.06) !important;
   padding-top:.5rem !important;
   padding-bottom:.7rem !important;
 }
@@ -301,9 +329,9 @@ section.main > div.block-container ~ div {
   box-shadow:none !important;
 }
 [data-testid="stChatInput"] {
-  background:#0d1b2a !important;
-  background-color:#0d1b2a !important;
-  border:1px solid rgba(91,140,255,.38) !important;
+  background:#15161b !important;
+  background-color:#15161b !important;
+  border:1px solid rgba(111,226,255,.38) !important;
   border-radius:16px !important;
   box-shadow:0 12px 32px rgba(0,0,0,.25) !important;
   overflow:hidden !important;
@@ -311,33 +339,33 @@ section.main > div.block-container ~ div {
 [data-testid="stChatInput"] > div,
 [data-testid="stChatInput"] > div > div,
 [data-testid="stChatInput"] [data-baseweb="textarea"] {
-  background:#0d1b2a !important;
-  background-color:#0d1b2a !important;
+  background:#15161b !important;
+  background-color:#15161b !important;
 }
 [data-testid="stChatInput"] textarea {
-  background:#0d1b2a !important;
-  background-color:#0d1b2a !important;
-  color:#f8fafc !important;
-  caret-color:#22d3ee !important;
+  background:#15161b !important;
+  background-color:#15161b !important;
+  color:#F3F4F6 !important;
+  caret-color:#6FE2FF !important;
 }
-[data-testid="stChatInput"] textarea::placeholder { color:#8194aa !important; opacity:1 !important; }
+[data-testid="stChatInput"] textarea::placeholder { color:#808185 !important; opacity:1 !important; }
 [data-testid="stChatInput"] button {
-  background:rgba(91,140,255,.18) !important;
-  background-color:rgba(91,140,255,.18) !important;
-  color:#b8ccff !important;
+  background:rgba(111,226,255,.18) !important;
+  background-color:rgba(111,226,255,.18) !important;
+  color:#D8D3FF !important;
   border-radius:10px !important;
 }
-[data-testid="stChatInput"] button * { color:#b8ccff !important; background:transparent !important; }
-[data-testid="stChatInput"] button:hover { background:rgba(91,140,255,.30) !important; color:#fff !important; }
+[data-testid="stChatInput"] button * { color:#D8D3FF !important; background:transparent !important; }
+[data-testid="stChatInput"] button:hover { background:rgba(111,226,255,.30) !important; color:#fff !important; }
 
 /* ---------- suggested questions ---------- */
-.suggest-title { color:#91a6bf !important; font-size:.78rem; font-weight:700; margin:.8rem 0 .48rem 0; }
+.suggest-title { color:#8E8F93 !important; font-size:.78rem; font-weight:700; margin:.8rem 0 .48rem 0; }
 /* ---------- clarification choices ---------- */
 div[data-testid="stVerticalBlock"] div.clarify-zone + div button,
 div.clarify-zone ~ div [data-testid="stButton"] button {
   background:transparent !important;
-  color:#c7d4e0 !important;
-  border:1px solid rgba(91,140,255,.28) !important;
+  color:#C9CACD !important;
+  border:1px solid rgba(111,226,255,.28) !important;
   text-align:left !important;
   font-weight:400 !important;
   padding:.55rem .9rem !important;
@@ -346,8 +374,8 @@ div.clarify-zone ~ div [data-testid="stButton"] button {
 }
 div[data-testid="stVerticalBlock"] div.clarify-zone + div button:hover,
 div.clarify-zone ~ div [data-testid="stButton"] button:hover {
-  background:rgba(91,140,255,.16) !important;
-  border-color:rgba(91,140,255,.55) !important;
+  background:rgba(111,226,255,.16) !important;
+  border-color:rgba(111,226,255,.55) !important;
   color:#fff !important;
 }
 
@@ -356,23 +384,23 @@ div.clarify-zone ~ div [data-testid="stButton"] button:hover {
 /* ---------- custom analysis card ---------- */
 .exira-analysis-card {
   display:flex; align-items:flex-start; gap:.72rem;
-  background:linear-gradient(135deg,#10243a,#0d1c2c);
-  border:1px solid rgba(34,211,238,.28);
+  background:linear-gradient(180deg,#141416,#0d0e12);
+  border:1px solid rgba(111,226,255,.28);
   border-radius:15px; padding:.8rem .9rem; margin:.75rem 0;
   box-shadow:0 10px 28px rgba(0,0,0,.12);
 }
 .exira-analysis-pulse {
   width:10px; height:10px; border-radius:50%; margin-top:.3rem; flex:0 0 auto;
-  background:#22d3ee; box-shadow:0 0 0 0 rgba(34,211,238,.55);
+  background:#6FE2FF; box-shadow:0 0 0 0 rgba(111,226,255,.55);
   animation:exiraPulse 1.25s infinite;
 }
 @keyframes exiraPulse {
-  0% { box-shadow:0 0 0 0 rgba(34,211,238,.55); }
-  70% { box-shadow:0 0 0 10px rgba(34,211,238,0); }
-  100% { box-shadow:0 0 0 0 rgba(34,211,238,0); }
+  0% { box-shadow:0 0 0 0 rgba(111,226,255,.55); }
+  70% { box-shadow:0 0 0 10px rgba(111,226,255,0); }
+  100% { box-shadow:0 0 0 0 rgba(111,226,255,0); }
 }
-.exira-analysis-title { color:#f8fafc !important; font-weight:750; font-size:.9rem; }
-.exira-analysis-sub { color:#9eb0c4 !important; font-size:.76rem; margin-top:.12rem; }
+.exira-analysis-title { color:#F3F4F6 !important; font-weight:750; font-size:.9rem; }
+.exira-analysis-sub { color:#9A9B9E !important; font-size:.76rem; margin-top:.12rem; }
 
 /* ---------- expanders ---------- */
 [data-testid="stExpander"],
@@ -380,113 +408,113 @@ div.clarify-zone ~ div [data-testid="stButton"] button:hover {
 [data-testid="stExpander"] summary,
 [data-testid="stExpander"] [data-testid="stExpanderToggleIcon"],
 [data-testid="stExpander"] [data-testid="stExpanderDetails"] {
-  background:#0d1b2a !important;
-  background-color:#0d1b2a !important;
-  color:#e8eef7 !important;
+  background:#15161b !important;
+  background-color:#15161b !important;
+  color:#E8E9EB !important;
 }
 [data-testid="stExpander"] {
-  border:1px solid rgba(148,163,184,.18) !important;
+  border:1px solid rgba(255,255,255,.10) !important;
   border-radius:12px !important;
   overflow:hidden !important;
 }
 [data-testid="stExpander"] summary { min-height:2.8rem !important; padding:.2rem .7rem !important; }
 [data-testid="stExpander"] summary:hover,
-[data-testid="stExpander"] details[open] summary { background:#12243a !important; background-color:#12243a !important; }
+[data-testid="stExpander"] details[open] summary { background:#1a1b1d !important; background-color:#1a1b1d !important; }
 [data-testid="stExpander"] summary *,
-[data-testid="stExpander"] [data-testid="stExpanderDetails"] * { color:#e8eef7 !important; }
+[data-testid="stExpander"] [data-testid="stExpanderDetails"] * { color:#E8E9EB !important; }
 [data-testid="stSidebar"] [data-testid="stExpander"],
 [data-testid="stSidebar"] [data-testid="stExpander"] details,
 [data-testid="stSidebar"] [data-testid="stExpander"] summary,
 [data-testid="stSidebar"] [data-testid="stExpander"] [data-testid="stExpanderDetails"] {
-  background:#0f2032 !important;
-  background-color:#0f2032 !important;
+  background:#101010 !important;
+  background-color:#101010 !important;
 }
 [data-testid="stSidebar"] [data-testid="stExpander"] { margin-bottom:.42rem !important; }
 [data-testid="stSidebar"] [data-testid="stExpander"] summary:hover,
 [data-testid="stSidebar"] [data-testid="stExpander"] details[open] summary {
-  background:#162c43 !important;
-  background-color:#162c43 !important;
+  background:#1f2022 !important;
+  background-color:#1f2022 !important;
 }
 
 /* ---------- developer context ---------- */
 .exira-dev-content {
-  color:#dce7f5 !important; font-size:.78rem; line-height:1.58; white-space:pre-wrap; overflow-wrap:anywhere;
-  background:#081522; border:1px solid rgba(148,163,184,.14); border-radius:9px; padding:.72rem; margin-top:.2rem;
+  color:#E4E5E7 !important; font-size:.78rem; line-height:1.58; white-space:pre-wrap; overflow-wrap:anywhere;
+  background:#0b0b0c; border:1px solid rgba(255,255,255,.09); border-radius:9px; padding:.72rem; margin-top:.2rem;
 }
 .exira-query-item {
-  display:flex; align-items:flex-start; gap:.5rem; color:#e2e8f0 !important; font-size:.77rem; line-height:1.45;
-  background:#081522; border:1px solid rgba(148,163,184,.14); border-radius:8px; padding:.55rem; margin-bottom:.4rem;
+  display:flex; align-items:flex-start; gap:.5rem; color:#E5E7EB !important; font-size:.77rem; line-height:1.45;
+  background:#0b0b0c; border:1px solid rgba(255,255,255,.09); border-radius:8px; padding:.55rem; margin-bottom:.4rem;
 }
-.exira-query-item span { color:#e2e8f0 !important; }
+.exira-query-item span { color:#E5E7EB !important; }
 .exira-query-num {
   flex:0 0 auto; display:inline-flex; align-items:center; justify-content:center; min-width:21px; height:21px;
-  border-radius:6px; background:rgba(91,140,255,.22); color:#dbeafe !important; font-size:.67rem; font-weight:800;
+  border-radius:6px; background:rgba(111,226,255,.22); color:#F3F4F6 !important; font-size:.67rem; font-weight:800;
 }
 
 .exira-answer-card {
-  background:#081522; border:1px solid rgba(148,163,184,.14); border-radius:9px;
+  background:#0b0b0c; border:1px solid rgba(255,255,255,.09); border-radius:9px;
   padding:.6rem .68rem; margin-bottom:.42rem;
 }
 .exira-answer-q {
-  color:#bfd2e8 !important; font-size:.74rem; font-weight:700;
+  color:#D1D2D5 !important; font-size:.74rem; font-weight:700;
   line-height:1.4; margin-bottom:.3rem;
 }
 .exira-answer-a {
-  color:#9db0c6 !important; font-size:.72rem; line-height:1.52;
+  color:#9A9B9E !important; font-size:.72rem; line-height:1.52;
   overflow-wrap:anywhere;
 }
 
 /* ---------- tabs/debug blocks ---------- */
 [data-baseweb="tab-list"] { background:transparent !important; gap:.15rem !important; }
-button[role="tab"] { background:transparent !important; color:#aebed1 !important; }
-button[role="tab"] * { color:#aebed1 !important; background:transparent !important; }
+button[role="tab"] { background:transparent !important; color:#A9AAAD !important; }
+button[role="tab"] * { color:#A9AAAD !important; background:transparent !important; }
 button[role="tab"][aria-selected="true"],
 button[role="tab"][aria-selected="true"] * { color:#fff !important; }
-[data-baseweb="tab-panel"] { background:transparent !important; color:#e8eef7 !important; }
+[data-baseweb="tab-panel"] { background:transparent !important; color:#E8E9EB !important; }
 .exira-debug-block {
-  background:#07131f; border:1px solid rgba(148,163,184,.17); border-radius:10px;
+  background:#0b0b0c; border:1px solid rgba(255,255,255,.10); border-radius:10px;
   padding:.8rem .9rem; margin:.4rem 0; overflow:auto;
-  color:#dce7f5 !important; font-family:Consolas, "Courier New", monospace;
+  color:#E4E5E7 !important; font-family:Consolas, "Courier New", monospace;
   font-size:.76rem; line-height:1.52; white-space:pre-wrap; overflow-wrap:anywhere;
 }
-.exira-debug-block * { color:#dce7f5 !important; }
-.exira-debug-heading { color:#f8fafc !important; font-size:.84rem; font-weight:750; margin:.7rem 0 .25rem 0; }
+.exira-debug-block * { color:#E4E5E7 !important; }
+.exira-debug-heading { color:#F3F4F6 !important; font-size:.84rem; font-weight:750; margin:.7rem 0 .25rem 0; }
 
 /* ---------- tables/dataframes ---------- */
 [data-testid="stDataFrame"] {
-  background:#07131f !important; border:1px solid rgba(148,163,184,.17) !important;
+  background:#0b0b0c !important; border:1px solid rgba(255,255,255,.10) !important;
   border-radius:12px !important; overflow:hidden !important;
 }
 
 /* ---------- chart cards ---------- */
 .exira-chart-card {
   border:1px solid var(--ex-border); border-radius:16px;
-  background:linear-gradient(180deg,#102033,#0b1828); padding:.78rem .9rem; margin:.75rem 0 .35rem 0;
+  background:linear-gradient(180deg,#121214,#0b0b0c); padding:.78rem .9rem; margin:.75rem 0 .35rem 0;
 }
-.exira-chart-title { color:#f8fafc !important; font-size:1rem; font-weight:750; }
-.exira-chart-sub { color:#8194aa !important; font-size:.71rem; margin-top:.12rem; }
+.exira-chart-title { color:#F3F4F6 !important; font-size:1rem; font-weight:750; }
+.exira-chart-sub { color:#808185 !important; font-size:.71rem; margin-top:.12rem; }
 .exira-route {
   display:inline-flex; align-items:center; gap:.35rem; padding:.24rem .5rem; border-radius:999px;
-  background:rgba(139,92,246,.10); border:1px solid rgba(139,92,246,.25); color:#d9c8ff !important;
+  background:rgba(216,211,255,.10); border:1px solid rgba(216,211,255,.25); color:#D8D3FF !important;
   font-size:.67rem; margin-top:.28rem;
 }
 
 /* ---------- inputs outside chat ---------- */
 [data-testid="stTextInput"] input,
 [data-testid="stTextArea"] textarea {
-  background:#0d1b2a !important; color:#f8fafc !important; border-color:rgba(148,163,184,.20) !important;
+  background:#15161b !important; color:#F3F4F6 !important; border-color:rgba(255,255,255,.12) !important;
 }
 [data-testid="stTextInput"] input::placeholder,
-[data-testid="stTextArea"] textarea::placeholder { color:#7e91a8 !important; opacity:1 !important; }
+[data-testid="stTextArea"] textarea::placeholder { color:#7E7F83 !important; opacity:1 !important; }
 
 .stAlert { border-radius:12px !important; }
-hr { border-color:rgba(148,163,184,.12) !important; }
+hr { border-color:rgba(255,255,255,.08) !important; }
 .modebar { opacity:.25 !important; }
 .modebar:hover { opacity:.82 !important; }
 ::-webkit-scrollbar { width:8px; height:8px; }
-::-webkit-scrollbar-track { background:#081522; }
-::-webkit-scrollbar-thumb { background:#294059; border-radius:10px; }
-::-webkit-scrollbar-thumb:hover { background:#3b5876; }
+::-webkit-scrollbar-track { background:#0b0b0c; }
+::-webkit-scrollbar-thumb { background:#2a2b2e; border-radius:10px; }
+::-webkit-scrollbar-thumb:hover { background:#3d3f44; }
 
 @media (max-width:860px) {
   .block-container { padding-left:1rem !important; padding-right:1rem !important; }
@@ -596,95 +624,18 @@ def _number_prefix(
     return ""
 
 
-def _plotly_layout(
-    fig,
-    title: str = "",
-    horizontal: bool = False
-):
-
-    if not PLOTLY_AVAILABLE:
-        return fig
-
-    fig.update_layout(
-        title=None,
-
-        paper_bgcolor="rgba(0,0,0,0)",
-        plot_bgcolor="rgba(0,0,0,0)",
-
-        font=dict(
-            color="#dce6f4",
-            family="Inter, Segoe UI, sans-serif"
-        ),
-
-        margin=dict(
-            l=18,
-            r=18,
-            t=18,
-            b=18
-        ),
-
-        hoverlabel=dict(
-            bgcolor="#0f1f32",
-            font_color="#f8fafc",
-            bordercolor="#31445e"
-        ),
-
-        legend=dict(
-            bgcolor="rgba(0,0,0,0)",
-            orientation="h",
-            yanchor="bottom",
-            y=1.01,
-            xanchor="left",
-            x=0,
-            font=dict(
-                size=11,
-                color="#aebed1"
-            ),
-        ),
-    )
-
-    fig.update_xaxes(
-        showgrid=False,
-        zeroline=False,
-        linecolor="rgba(148,163,184,.16)",
-
-        tickfont=dict(
-            color="#9fb0c5",
-            size=11
-        ),
-
-        title_font=dict(
-            color="#9fb0c5",
-            size=11
-        ),
-    )
-
-    fig.update_yaxes(
-        gridcolor="rgba(148,163,184,.10)",
-        zeroline=False,
-        linecolor="rgba(148,163,184,.16)",
-
-        tickfont=dict(
-            color="#9fb0c5",
-            size=11
-        ),
-
-        title_font=dict(
-            color="#9fb0c5",
-            size=11
-        ),
-    )
-
-    return fig
+def _plotly_layout(fig, title: str = "", horizontal: bool = False):
+    """Kept for backward compatibility — theme now lives in charts/exira_charts.py."""
+    return apply_theme(fig, horizontal=horizontal)
 
 
 # =========================================================
 # SESSION STATE
 # =========================================================
 
-def init_state():
+def init_state(d=None):
 
-    d = st.session_state
+    d = st.session_state if d is None else d
 
     d.setdefault("stage", "login")
 
@@ -791,12 +742,15 @@ def init_state():
     )
 
     d.setdefault("flow_traces", [])        # [{"question","trace"}] per TRADE node
+    d.setdefault("thinking_hs", [])        # HS layer traces of THINKING tasks in this flow
     d.setdefault("flow_run", None)  
     d.setdefault("pending_clarify", None)         # {"qid","question","options"} while open
     d.setdefault("last_flow", None)
     d.setdefault("flow_text", "")           # what the user typed
     d.setdefault("flow_sent", "")           # the resolved query that ran
     d.setdefault("last_trade_trace", None)
+    d.setdefault("last_trade_execution", None)
+    d.setdefault("thinking_results", [])
     d.setdefault("last_web", None)
     d.setdefault("company_id", None)
     d.setdefault("session_id", None)
@@ -887,7 +841,24 @@ def init_state():
 
 init_state()
 
-S = st.session_state
+# `S` is st.session_state on the UI thread and the running question's private
+# copy inside a worker thread (see question_runner.py), so a stopped question
+# never touches the real state.
+S = qr.SessionProxy()
+
+
+def _app_state_keys() -> frozenset:
+    defaults = {}
+    init_state(defaults)
+    return frozenset(defaults) | {"currency_context", "q_started"}
+
+
+# Keys a question run may read and write. UI-only keys (ui_job, ui_queue,
+# ui_stopped, widget keys) are never staged or committed.
+APP_STATE_KEYS = _app_state_keys()
+# Append-only and large: copied as a new list, items shared.
+SHALLOW_STATE_KEYS = ("turns",)
+QUEUE_LIMIT = 1          # questions waiting behind the running one
 
 
 def build_memory() -> dict:
@@ -908,6 +879,19 @@ def build_memory() -> dict:
             persona_to_text(S.persona)
             if S.persona
             else "",
+
+        # Keep the conversational layer aware of the HS scopes already resolved
+        # in this engine session.  The deterministic recall handler below uses
+        # this directly; exposing it here also prevents memory prompts from being
+        # blind to scope state that is visible in the UI.
+        "hs_cache":
+            ENGINE.hs_cache(S.sid)
+            if S.sid
+            else {"company": "", "rows": []},
+
+        # Recent captured answers plus compact execution metadata (HS scope,
+        # currency, route). This is authoritative conversational evidence.
+        "captured_responses": compact_captured_responses(S.answers),
     }
 
 
@@ -1100,8 +1084,8 @@ def onb_build_profile(
 
     if cid is None:
         st.error(
-            "That company could not be added — you may already have 5, "
-            "or a company with that name."
+            "That company could not be added — your company limit is reached, "
+            "or a company with that name already exists."
         )
         return
 
@@ -2153,6 +2137,18 @@ def push_turn(
     trace=None
 ):
 
+    qr.checkpoint()
+
+    # ⏱ Response timer (testing): clock starts when the user sends a message and is
+    # stamped on the next answer that carries a trace. Stored in the trace, so it is
+    # saved with the answer and shown again when the chat is reopened.
+    if role == "user":
+        S["q_started"] = time.time()
+    elif isinstance(trace, dict) and "elapsed_s" not in trace and S.get("q_started"):
+        elapsed = time.time() - S["q_started"]
+        if elapsed >= 1.0:  # skips instant re-pushes when an old chat is restored
+            trace["elapsed_s"] = round(elapsed, 1)
+
     S.turns.append(
         {
             "role":
@@ -2299,7 +2295,7 @@ def record_query(
 
         except Exception as exc:
 
-            st.warning(
+            qr.warn(
                 f"Query summary failed: "
                 f"{exc}"
             )
@@ -2318,18 +2314,23 @@ def record_query(
 
         try:
 
-            S.persona = (
-                build_and_save_persona(
-                    S.session_id,
-                    S.persona_turns,
-                    recent_turns=1,
-                    persona=S.persona
-                )
+            # same as build_and_save_persona(), with the save held back until
+            # the question commits (a stopped question saves nothing)
+            S.persona = update_persona_after_turn(
+                persona=(
+                    S.persona
+                    if S.persona is not None
+                    else load_persona(S.session_id)
+                ),
+                messages_for_memory=S.persona_turns,
+                user_id=S.session_id,
+                recent_turns=1,
             )
+            qr.persist(save_persona, S.persona, S.session_id)
 
         except Exception as exc:
 
-            st.warning(
+            qr.warn(
                 f"Persona update failed: "
                 f"{exc}"
             )
@@ -2569,75 +2570,557 @@ def trace_ok(trace: dict) -> bool:
     return True
 
 
+def current_currency_context() -> dict:
+    return S.get("currency_context") or {"active": False, "status": "no_conversion"}
+
+
+def currency_execution_text(text: str) -> str:
+    return rewrite_query_to_usd(text, current_currency_context())
+
+
+def currency_display_response(resp: dict) -> dict:
+    return convert_engine_response_for_user(resp, current_currency_context())
+
+
 # ─────────────── handlers the connector calls ───────────────
 
 def ui_personal(question: str) -> str:
+    qr.step("profile")
     return answer_from_memory(question, build_memory())
 
 
 def ui_web(question: str) -> str:
-    with st.spinner("Looking this up on the web..."):
-        result = web_search(question, build_memory())
+    qr.step("web")
+    result = web_search(question, build_memory())
     S.last_web = result
     return as_context(result, "From the web")
 
 
-def ui_trade(question: str) -> dict:
-    """One sub-question through the engine. Auto-proceeds past the confirm gate.
+def _trade_task_query(task: dict) -> str:
+    """Read the executable query from a Trade Mini Connector task."""
+    return str(
+        task.get("resolved_query")
+        or task.get("query")
+        or task.get("question")
+        or task.get("text")
+        or ""
+    ).strip()
 
-    Returns {"text", "ok", "pending"}. pending means the engine wants an HS
-    domain pick before it can go any further.
+
+def _task_hs_scope(task: dict, route: str) -> dict:
+    """HS scope from the HS layer for this task, as the route should see it.
+    Always a dict for TEXT2SQL (empty = no scope), so text2sql never runs its own
+    HS ladder or picker."""
+    return HS.for_route(task.get("hs_scope"), route) or {"products": [], "hs_only": []}
+
+
+def _text2sql_task_handler(task: dict) -> dict:
     """
-    resp = ENGINE.send(S.sid, question)
-    print("RAW ENGINE RESP:", json.dumps(resp, default=str)[:])
+    Execute ONE atomic Trade task through the existing Text2SQL engine.
+
+    This is the old ui_trade engine behavior, moved behind the new
+    Trade Router / Mini Connector architecture.
+    """
+    question = _trade_task_query(task)
+    execution_question = currency_execution_text(question)
+
+    if not question:
+        return {
+            "text": "",
+            "ok": False,
+            "pending": False,
+            "needs_answer": False,
+            "error": "TEXT2SQL task has an empty query.",
+        }
+
+    raw_resp = ENGINE.send(S.sid, execution_question, hs_scope=_task_hs_scope(task, "TEXT2SQL"))
+
+    print(
+        "RAW TEXT2SQL ENGINE RESP:",
+        json.dumps(raw_resp, default=str)[:],
+    )
+
+    resp = currency_display_response(raw_resp)
     parsed = consume(resp)
 
     if parsed["options"]:
         S.options = parsed["options"]
+
     S.selecting = ENGINE.scope_pending(S.sid)
     sync_scope()
 
     if S.selecting:
-        # show the domain question so the user knows what is being asked
+        # Show the domain question so the user knows what is being asked.
         for t in parsed["texts"]:
             push_turn("assistant", t)
-        return {"text": "", "ok": False, "pending": True}
+
+        return {
+            "text": "",
+            "ok": False,
+            "pending": True,
+            "needs_answer": False,
+        }
+    
+    if task.get("subquery_id") and ENGINE.clarification_pending(S.sid):
+        asked = "\n".join(t for t in parsed["texts"] if t).strip()
+        opts = options_from(asked) or (parsed["options"] or [])[:3]
+        pick = opts[0] if opts else question
+        print(f"[TEXT2SQL] {task.get('task_id')} clarification auto-answered: {pick}")
+        raw_resp = ENGINE.send(S.sid, currency_execution_text(pick))
+        parsed = consume(currency_display_response(raw_resp))
+        sync_scope()
 
     if ENGINE.clarification_pending(S.sid):
-        asked = "\n".join(t for t in parsed["texts"] if t).strip()
+        asked = "\n".join(
+            t
+            for t in parsed["texts"]
+            if t
+        ).strip()
+
         for t in parsed["texts"]:
             push_turn("assistant", t)
 
         opts = options_from(asked)
-        if not opts:
-            opts = (parsed["options"] or S.options)[:3]   # engine followups
 
         if not opts:
-            return {"text": asked, "ok": False, "pending": False}
+            opts = (
+                parsed["options"]
+                or S.options
+            )[:3]
 
-        S.pending_clarify = {"qid": "", "question": asked, "options": opts}
-        # qid is filled in by finish_flow when the run reports the pause
-        return {"text": "", "ok": False, "pending": False, "needs_answer": True}
+        if not opts:
+            return {
+                "text": asked,
+                "ok": False,
+                "pending": False,
+                "needs_answer": False,
+            }
+
+        S.pending_clarify = {
+            "qid": "",
+            "question": asked,
+            "options": opts,
+        }
+
+        return {
+            "text": "",
+            "ok": False,
+            "pending": False,
+            "needs_answer": True,
+        }
 
     trace = parsed["trace"]
 
     if parsed["confirm"]:
-        done = ENGINE.confirm(S.sid, "proceed")
-        parsed = consume(done)
+        done_raw = ENGINE.confirm(
+            S.sid,
+            "proceed",
+        )
+
+        parsed = consume(currency_display_response(done_raw))
+
         if parsed["options"]:
             S.options = parsed["options"]
+
         sync_scope()
+
+        trace = (
+            parsed["trace"]
+            or trace
+        )
+
+    if trace:
+        S.last_trade_trace = trace
+
+        S.flow_traces.append(
+            {
+                "question": question,
+                "task_id": str(
+                    task.get("task_id")
+                    or task.get("id")
+                    or ""
+                ),
+                "trace": trace,
+            }
+        )
+
+    answer_text = "\n".join(
+        t
+        for t in parsed["texts"]
+        if t
+    ).strip()
+
+    return {
+        "status": "FINAL",
+        "text": answer_text,
+        "ok": trace_ok(trace),
+        "pending": False,
+        "needs_answer": False,
+        "data": trace,
+        "generated_questions": [],
+    }
+
+
+def _comtrade_task_handler(task: dict) -> dict:
+    """
+    COMTRADE executor: ONE atomic Trade task on UN Comtrade country-level data.
+
+        Decision Layer -> Mini Connector -> Trade Router -> HERE
+            -> trade_decision.comtrade.send(S.sid, query)
+
+    Stateful in the same engine session (its own session["comtrade"] section).
+    Same behaviour as the Text2SQL handler: no HS picker, clarification pauses the
+    flow (sub-queries auto-answer), confirmation is auto-proceeded.
+    """
+    question = _trade_task_query(task)
+
+    if not question:
+        return {
+            "text": "",
+            "ok": False,
+            "pending": False,
+            "needs_answer": False,
+            "error": "COMTRADE task has an empty query.",
+        }
+
+    resp = COMTRADE.send(S.sid, question, hs_contract=HS.comtrade_contract(task.get("hs_scope")))
+
+    print(
+        "RAW COMTRADE RESP:",
+        json.dumps(resp, default=str)[:],
+    )
+
+    if resp.get("error"):
+        return {
+            "text": "",
+            "ok": False,
+            "pending": False,
+            "needs_answer": False,
+            "error": str(resp["error"]),
+        }
+
+    parsed = consume(resp)
+
+    if parsed["options"]:
+        S.options = parsed["options"]
+
+    if task.get("subquery_id") and COMTRADE.clarification_pending(S.sid):
+        asked = "\n".join(t for t in parsed["texts"] if t).strip()
+        opts = options_from(asked) or (parsed["options"] or [])[:3]
+        pick = opts[0] if opts else question
+        print(f"[COMTRADE] {task.get('task_id')} clarification auto-answered: {pick}")
+        parsed = consume(COMTRADE.send(S.sid, pick))
+
+    if COMTRADE.clarification_pending(S.sid):
+        asked = "\n".join(t for t in parsed["texts"] if t).strip()
+
+        for t in parsed["texts"]:
+            push_turn("assistant", t)
+
+        opts = options_from(asked) or (parsed["options"] or S.options)[:3]
+
+        if not opts:
+            return {
+                "text": asked,
+                "ok": False,
+                "pending": False,
+                "needs_answer": False,
+            }
+
+        S.pending_clarify = {
+            "qid": "",
+            "question": asked,
+            "options": opts,
+            "route": "COMTRADE",       # the answer goes back to comtrade, not text2sql
+        }
+
+        return {
+            "text": "",
+            "ok": False,
+            "pending": False,
+            "needs_answer": True,
+        }
+
+    trace = parsed["trace"]
+
+    if parsed["confirm"]:
+        parsed = consume(COMTRADE.confirm(S.sid, "proceed"))
+
+        if parsed["options"]:
+            S.options = parsed["options"]
+
         trace = parsed["trace"] or trace
 
     if trace:
         S.last_trade_trace = trace
-        S.flow_traces.append({"question": question, "trace": trace})
 
-    text = "\n".join(t for t in parsed["texts"] if t).strip()
-    return {"text": text, "ok": trace_ok(trace), "pending": False}
+        S.flow_traces.append(
+            {
+                "question": question,
+                "task_id": str(task.get("task_id") or task.get("id") or ""),
+                "trace": trace,
+            }
+        )
+
+    answer_text = "\n".join(t for t in parsed["texts"] if t).strip()
+
+    return {
+        "status": "FINAL",
+        "text": answer_text,
+        "ok": trace_ok(trace),
+        "pending": False,
+        "needs_answer": False,
+        "data": trace,
+        "generated_questions": [],
+    }
+
+
+def _thinking_task_handler(task: dict) -> dict:
+    """
+    THINKING executor: runs the Thinking Layer for one trade task.
+
+        Decision Layer -> Mini Connector -> Trade Router -> HERE
+            -> trade_decision.thinking.thinking_master.run(query, S.sid, dependency_answers)
+
+    The thinking master runs its own sub-question loop (max 5) and returns a
+    final answer, so this always returns status FINAL. The full result (charts,
+    steps) is kept in S.thinking_results and attached to the turn by finish_flow.
+    """
+    query = _trade_task_query(task)
+    execution_query = currency_execution_text(query)
+
+    dependency_answers = (
+        task.get("dependency_answers")
+        or {}
+    )
+
+    # HS codes were resolved by the HS layer above the routes: pass them as a note
+    # the thinking master can copy into its sub-questions.
+    hs_note = HS.thinking_note(task.get("hs_scope"))
+    if hs_note:
+        execution_query = f"{execution_query}\n\n{hs_note}"
+        S.thinking_hs.append({"question": query, "hs_scope": HS.for_route(task.get("hs_scope"), "THINKING")})
+
+    final_raw = thinking_run(
+        execution_query,
+        S.sid,
+        dependency_answers=dependency_answers,
+    )
+    final = convert_result_for_user(final_raw, current_currency_context())
+
+    print(
+        "\n========== THINKING LAYER =========="
+    )
+    for step in final.get("steps") or []:
+        print(
+            f"  step {step['n']} [{step['tool']}] {step['status']}: "
+            f"{step['sub_question']}"
+        )
+    print(
+        f"  stopped: {final.get('stopped_reason')}  ({final.get('seconds')}s)"
+    )
+    if final.get("error"):
+        print(f"  error: {final['error']}")
+    print(
+        "====================================\n"
+    )
+
+    S.thinking_results.append(
+        {
+            "task_id": (
+                task.get("task_id")
+                or task.get("id")
+            ),
+            **final,
+        }
+    )
+
+    answered = any(
+        step.get("status") == "ok"
+        for step in final.get("steps") or []
+    ) or (
+        not final.get("steps")
+        and bool(dependency_answers)
+        and not final.get("error")
+    )
+
+    return {
+        "status": "FINAL",
+        "answer": final.get("text", ""),
+        "ok": bool(final.get("text")) and answered,
+        "data": {
+            "thinking": True,
+            "task_id": task.get("task_id") or task.get("id"),
+            "stopped_reason": final.get("stopped_reason"),
+            "steps_used": final.get("steps_used"),
+        },
+        "error": final.get("error") or "",
+        "generated_questions": [],
+    }
+
+
+def ui_trade(
+    question: str,
+    node: dict = None,
+) -> dict:
+    """
+    Execute one outer TRADE parent through the new Trade Mini Connector.
+
+    Flow:
+        FlowRun
+            -> ui_trade(question, node)
+            -> execute_trade_parent(...)
+            -> trade_router.py
+               -> TEXT2SQL
+               -> THINKING
+
+    The complete Decision Layer result is attached to node["trade_decision"]
+    before FlowRun starts.
+    """
+    qr.step("trade")
+
+    # HS resolution layer: where did this node's products come from? (WEB/PERSONAL
+    # parents enable the web HS6 step). Reset to {} for nodes without context.
+    if S.sid:
+        ENGINE.set_hs_context(
+            S.sid,
+            (node or {}).get("hs_context") if isinstance(node, dict) else {},
+        )
+
+    # ---------------------------------------------------------
+    # Safety / backward-compatible fallback
+    # ---------------------------------------------------------
+    #
+    # If this function is called outside the new FlowRun path,
+    # there may be no full node yet. Preserve the old Text2SQL
+    # behavior rather than crashing.
+    # ---------------------------------------------------------
+
+    if not isinstance(node, dict):
+        return _text2sql_task_handler(
+            {
+                "task_id": "legacy-trade",
+                "id": "legacy-trade",
+                "query": question,
+                "text": question,
+                "route": "TRADE",
+                "trade_executor": "TEXT2SQL",
+            }
+        )
+
+    decision = node.get(
+        "trade_decision"
+    )
+
+    if not isinstance(
+        decision,
+        dict,
+    ):
+        return _text2sql_task_handler(
+            {
+                **node,
+                "query": question,
+                "text": question,
+                "resolved_query": question,
+                "trade_executor": "TEXT2SQL",
+            }
+        )
+
+    # ---------------------------------------------------------
+    # Preserve FlowRun's rewritten runtime question.
+    # ---------------------------------------------------------
+    #
+    # This matters when the outer Flow Builder node depends on
+    # an earlier outer node. FlowRun may rewrite the question
+    # using the earlier answer before dispatching it here.
+    # ---------------------------------------------------------
+
+    runtime_node = dict(node)
+
+    runtime_node[
+        "resolved_query"
+    ] = question
+
+    runtime_node[
+        "query"
+    ] = question
+
+    runtime_node[
+        "text"
+    ] = question
+
+    # ---------------------------------------------------------
+    # Execute DIRECT / SPLIT through the Mini Connector.
+    # ---------------------------------------------------------
+
+    result = execute_trade_parent(
+        parent_node=runtime_node,
+        text2sql_handler=
+            _text2sql_task_handler,
+        thinking_handler=
+            _thinking_task_handler,
+        comtrade_handler=
+            _comtrade_task_handler,
+    )
+
+    S.last_trade_execution = result
+
+    print(f"\n===== TRADE RESULT {result.get('parent_id')} · {result.get('decision_type')} =====")
+    for part_id, part in (result.get("parts") or {}).items():
+        print(f"  [{part_id}] {part.get('executor')} · ok={part.get('ok')}")
+        print(f"  {str(part.get('text') or part.get('error') or '').strip()[:800]}")
+    print("=" * 50 + "\n")
+
+    return {
+        "text": str(
+            result.get(
+                "text",
+                "",
+            )
+            or ""
+        ).strip(),
+
+        "ok": bool(
+            result.get(
+                "ok",
+                False,
+            )
+        ),
+
+        "pending": bool(
+            result.get(
+                "pending",
+                False,
+            )
+        ),
+
+        "needs_answer": bool(
+            result.get(
+                "needs_answer",
+                False,
+            )
+        ),
+
+        "trade_execution":
+            result,
+    }
 
 
 FLOW_HANDLERS = {"personal": ui_personal, "trade": ui_trade, "web": ui_web}
+
+
+# The connector's final combine pass is "Writing the answer" in the progress
+# checklist. Wrapped here so summarizer/connector.py stays untouched; the step
+# is a no-op outside a question run.
+if not getattr(FlowRun._combine, "_exira_step", False):
+    _connector_combine = FlowRun._combine
+
+    def _combine_with_step(self):
+        qr.step("write")
+        return _connector_combine(self)
+
+    _combine_with_step._exira_step = True
+    FlowRun._combine = _combine_with_step
 
 
 # ─────────────── the flow ───────────────
@@ -2663,6 +3146,8 @@ def finish_flow(out: dict):
     trace["route"] = S.last_route
     trace["resolution"] = S.last_resolution
     trace["flow"] = S.last_flow
+    if S.last_trade_execution:
+        trace["trade_execution"] = S.last_trade_execution
     trace["parts"] = out.get("answers") or {}
     trace["asked"] = out.get("asked") or {}
 
@@ -2675,16 +3160,33 @@ def finish_flow(out: dict):
         if qid:
             charts.append({"qid": qid, "trace": item["trace"]})
     charts.sort(key=lambda c: c["qid"])
+    hs_resolutions = []
+    for item in S.flow_traces:
+        hs = (item.get("trace") or {}).get("hs_resolution")
+        if hs:
+            hs_resolutions.append({"question": item.get("question") or "", **hs})
+    hs_resolutions.extend(S.thinking_hs or [])
+    if not hs_resolutions and (S.last_trade_trace or {}).get("hs_resolution"):
+        hs_resolutions.append(S.last_trade_trace["hs_resolution"])
+    if hs_resolutions:
+        trace["hs_resolutions"] = hs_resolutions
     if len(charts) > 1:
         trace["charts"] = charts
     if S.last_web:
         trace["web"] = S.last_web
+    if S.thinking_results:
+        trace["thinking"] = S.thinking_results
+    currency_ctx = current_currency_context()
+    if currency_ctx.get("active"):
+        trace["currency"] = currency_trace(currency_ctx)
 
+    trace = stamp_execution_context(trace)
+    qr.step("write")
     push_turn("assistant", out["answer"], trace)
     record_query(memory_entry(S.flow_text, S.flow_sent))
-    capture(S.answers, S.flow_text, out["answer"])
+    capture(S.answers, S.flow_text, out["answer"], trace=trace)
     if S.session_id is not None:
-        db.save_answer(S.session_id, S.flow_text, out["answer"])
+        qr.persist(db.save_answer, S.session_id, S.flow_text, out["answer"], trace=trace)
 
 def resume_clarification(reply: str):
     """Send the user's clarification answer back into the paused node."""
@@ -2708,9 +3210,15 @@ def resume_clarification(reply: str):
     S.pending_clarify = None
     push_turn("user", chosen)
 
+    # The question came from comtrade: its answer goes back to comtrade.
+    if pending.get("route") == "COMTRADE":
+        _resume_comtrade_clarification(chosen)
+        return
+
     try:
-        resp = ENGINE.send(S.sid, chosen)
-        parsed = consume(resp)
+        qr.step("trade")
+        raw_resp = ENGINE.send(S.sid, currency_execution_text(chosen))
+        parsed = consume(currency_display_response(raw_resp))
         if parsed["options"]:
             S.options = parsed["options"]
         sync_scope()
@@ -2732,8 +3240,8 @@ def resume_clarification(reply: str):
             return
 
         if parsed["confirm"]:
-            done = ENGINE.confirm(S.sid, "proceed")
-            parsed = consume(done)
+            done_raw = ENGINE.confirm(S.sid, "proceed")
+            parsed = consume(currency_display_response(done_raw))
             if parsed["options"]:
                 S.options = parsed["options"]
             sync_scope()
@@ -2749,19 +3257,195 @@ def resume_clarification(reply: str):
         S.flow_run = None
         push_turn("assistant", f"Error: {exc}")
 
+def _resume_comtrade_clarification(chosen: str):
+    """resume_clarification for a question asked by the COMTRADE route."""
+    try:
+        parsed = consume(COMTRADE.send(S.sid, chosen))
+        if parsed["options"]:
+            S.options = parsed["options"]
+
+        # we pause once per node only, so a second question is taken as the answer
+        if COMTRADE.clarification_pending(S.sid):
+            asked_again = "\n".join(t for t in parsed["texts"] if t).strip()
+            for t in parsed["texts"]:
+                push_turn("assistant", t)
+            if S.flow_run:
+                finish_flow(S.flow_run.supply_answer(asked_again))
+            return
+
+        if parsed["confirm"]:
+            parsed = consume(COMTRADE.confirm(S.sid, "proceed"))
+            if parsed["options"]:
+                S.options = parsed["options"]
+
+        if parsed["trace"]:
+            S.last_trade_trace = parsed["trace"]
+            S.flow_traces.append({"question": chosen, "trace": parsed["trace"]})
+
+        text = "\n".join(t for t in parsed["texts"] if t).strip()
+        if S.flow_run:
+            finish_flow(S.flow_run.supply_answer(text))
+    except Exception as exc:
+        S.flow_run = None
+        push_turn("assistant", f"Error: {exc}")
+
+
 def start_flow(text: str, sent: str, memory: dict):
-    """Build, tag and start a flow for one resolved query."""
-    flow = tag_flow(build_flow(sent, memory), memory)
+    """Build, classify, apply trade decisions, and start a flow."""
+    qr.step("plan")
+
+    # Existing Flow Builder + high-level classifier.
+    flow = tag_flow(
+        build_flow(sent, memory),
+        memory,
+    )
+
+    # Currency conversion sits after Flow Builder/classification and before the
+    # Trade Decision Layer. It runs only when this request actually contains
+    # at least one TRADE node. One frozen rate is shared by the whole request.
+    has_trade = any((n.get("route") or "TRADE") == "TRADE" for n in flow.get("questions", []))
+    currency_ctx = (
+        resolve_request_currency_context(
+            current_message=text,
+            resolved_query=sent,
+            memory=memory,
+        )
+        if has_trade
+        else {"active": False, "status": "no_conversion"}
+    )
+    S.currency_context = currency_ctx
+    if currency_ctx.get("status") in {"ambiguous", "error"}:
+        detail = currency_ctx.get("ambiguity") or currency_ctx.get("reason") or "Currency could not be resolved safely."
+        push_turn(
+            "assistant",
+            f"I could not safely resolve the currency for this trade query. {detail} Please specify the currency name or ISO code.",
+            {"route": "CURRENCY", "currency": currency_trace(currency_ctx)},
+        )
+        return
+    if currency_ctx.get("active"):
+        print("\n===== CURRENCY RESOLVER =====")
+        print(json.dumps(currency_trace(currency_ctx), indent=2, ensure_ascii=False, default=str))
+        print("================================\n")
+
+    # HS layer: once per TRADE node, above the three trade routes.
+    resolved = HS.resolve_flow(flow, S.sid)
+    if resolved["picker"]:
+        _ask_hs_pick(resolved, text, sent, memory)
+        return
+
+    _run_flow(resolved["flow"], text, sent, memory)
+
+
+def _ask_hs_pick(resolved: dict, text: str, sent: str, memory: dict):
+    """The HS layer needs the user to pick an HS domain before the flow can start."""
+    pick = resolved["picker"]
+    S.pending_hs_pick = {"flow": resolved["flow"], "pick": pick,
+                         "text": text, "sent": sent, "memory": memory}
+    S.options = list(pick["labels"])
+    S.selecting = True
+    push_turn("assistant", pick["question"])
+
+
+def resume_hs_pick(reply: str):
+    """User answered the HS layer's domain picker: record it, finish the HS layer,
+    then start the flow that was waiting."""
+    pending = S.get("pending_hs_pick")
+    S.pending_hs_pick = None
+    S.selecting = False
+    if not pending:
+        return
+    try:
+        HS.apply_picker_answer(pending["flow"], S.sid, pending["pick"], reply)
+        resolved = HS.resolve_flow(pending["flow"], S.sid)
+        if resolved["picker"]:
+            _ask_hs_pick(resolved, pending["text"], pending["sent"], pending["memory"])
+            return
+        _run_flow(resolved["flow"], pending["text"], pending["sent"], pending["memory"])
+    except Exception as exc:
+        S.flow_run = None
+        push_turn("assistant", f"Error: {exc}")
+
+
+def _run_flow(flow: dict, text: str, sent: str, memory: dict):
+    """Trade decisions, then walk the flow (after the HS layer)."""
+    # New Trade Decision Layer.
+    # PERSONAL / WEB nodes remain unchanged.
+    # TRADE nodes receive trade_decision and, for DIRECT decisions,
+    # trade_executor = TEXT2SQL or THINKING.
+    flow = attach_trade_decisions(flow)
+    qr.plan_steps(n.get("route") or "TRADE" for n in flow.get("questions", []))
+
+    # Temporary debug output while integrating the new architecture.
+    print("\n===== TRADE DECISIONS =====")
+    for node in flow.get("questions", []):
+        d = node.get("trade_decision")
+        if not d:
+            continue
+        if d.get("decision_type") == "SPLIT":
+            print(f"  {node['id']}: SPLIT")
+            for sq in d.get("subqueries") or []:
+                print(f"     {sq['subquery_id']} -> {sq['execution_route']}: {sq['query']}")
+        else:
+            print(f"  {node['id']}: DIRECT -> {d.get('execution_route')}")
+    print("===========================\n")
+   
+
     S.last_flow = flow
-    S.last_route = (flow["questions"][0].get("route", "TRADE")
-                    if len(flow["questions"]) == 1 else "FLOW")
+    S.last_route = (
+        flow["questions"][0].get("route", "TRADE")
+        if len(flow["questions"]) == 1
+        else "FLOW"
+    )
     S.flow_text, S.flow_sent = text, sent
     S.last_trade_trace = None
+    S.last_trade_execution = None
     S.flow_traces = []
+    S.thinking_hs = []
+    S.thinking_results = []
     S.last_web = None
 
-    S.flow_run = FlowRun(flow, memory, FLOW_HANDLERS, original_question=sent)
+    # Existing outer connector remains unchanged at this stage.
+    S.flow_run = FlowRun(
+        flow,
+        memory,
+        FLOW_HANDLERS,
+        original_question=sent,
+    )
     finish_flow(S.flow_run.start())
+
+
+def ensure_engine_session() -> bool:
+    """Make sure this chat's engine session still exists in the store.
+
+    If it expired (idle past the TTL) or was removed, start a new one,
+    save its id on the chat session and restore the HS scope.
+    Returns True when the engine session was replaced.
+    """
+    old = S.get("sid")
+    if ENGINE.exists(old):
+        return False
+
+    S.sid = ENGINE.start()
+    if S.get("session_id") is not None:
+        db.save_session(S.session_id, engine_sid=S.sid)
+    ENGINE.inject_memory(S.sid, build_memory())
+    if S.get("hs_code"):
+        try:
+            ENGINE.set_hs(S.sid, S.hs_code)
+        except Exception:
+            pass
+    else:
+        ENGINE.skip_setup(S.sid)
+
+    # whatever the old engine session was waiting for is gone with it
+    S.selecting = False
+    S.pending_clarify = None
+    S.pending_confirm = None
+    S.pending_hs_pick = None
+    S.flow_run = None
+
+    print(f"[ENGINE RECOVER] session_id={S.get('session_id')} old={old} new={S.sid}")
+    return True
 
 
 def handle_message(text: str, from_list: bool = False):
@@ -2774,7 +3458,13 @@ def handle_message(text: str, from_list: bool = False):
     while history and history[-1]["role"] == "USER":
         history.pop()
 
+    ensure_engine_session()
     ENGINE.inject_memory(S.sid, build_memory())
+
+    # ---- the HS layer's domain pick, before the flow starts ----
+    if S.get("pending_hs_pick"):
+        resume_hs_pick(text)
+        return
 
     # ---- an HS domain pick, possibly in the middle of a flow ----
     if S.pending_clarify:
@@ -2782,7 +3472,9 @@ def handle_message(text: str, from_list: bool = False):
         return
     if S.selecting:
         try:
-            apply_engine_response(ENGINE.send(S.sid, text))
+            qr.step("trade")
+            raw_resp = ENGINE.send(S.sid, currency_execution_text(text))
+            apply_engine_response(currency_display_response(raw_resp))
         except Exception as exc:
             push_turn("assistant", f"Error: {exc}")
             return
@@ -2794,32 +3486,35 @@ def handle_message(text: str, from_list: bool = False):
                 push_turn("assistant", f"Error: {exc}")
         return
 
+    qr.step("understand")
     memory = build_memory()
 
-    # ---- a suggested question is already standalone: today's path ----
+    # Every typed question goes to the Analyzer. "Which HS code did you use for
+    # that analysis?" is handled there as ANSWER_RECALL (summarizer/answer_recall.py
+    # reads the HS scope stored in each captured answer's trace).
+
+    # ---- suggested question is already standalone ----
+    #
+    # Previously this path called ENGINE.send() directly, which bypassed
+    # Flow Builder -> Classifier -> Trade Decision Layer.
+    # Suggested questions now use the same orchestration path as normal queries.
     if from_list:
         S.last_resolution = None
-        S.last_route = "TRADE"
         sent = text
+
         try:
-            parsed = apply_engine_response(
-                ENGINE.send(S.sid, sent, source="followup")
+            start_flow(
+                text=text,
+                sent=sent,
+                memory=memory,
             )
-            attach_meta()
-            if S.selecting:
-                return
-            if parsed["confirm"]:
-                run_confirm("proceed", sent, memory, "TRADE")
-                return
-            maybe_web(sent, memory, "TRADE")
         except Exception as exc:
-            push_turn("assistant", f"Error: {exc}")
-            return
-        record_query(memory_entry(text, sent))
-        answer_text = last_assistant_text()
-        capture(S.answers, text, answer_text)
-        if S.session_id is not None:
-            db.save_answer(S.session_id, text, answer_text)
+            S.flow_run = None
+            push_turn(
+                "assistant",
+                f"Error: {exc}",
+            )
+
         return
 
     # ---- resolve, then split, tag and walk ----
@@ -2859,6 +3554,14 @@ def run_confirm(
 ):
 
     S.pending_confirm = None
+
+    if ensure_engine_session():
+        push_turn(
+            "assistant",
+            "This session was idle for too long, so the pending query was cleared. "
+            "Please ask it again."
+        )
+        return
 
     try:
 
@@ -2915,7 +3618,7 @@ def run_confirm(
                 answer_text
             )
             if S.session_id is not None:
-                db.save_answer(S.session_id, last_user, answer_text)
+                qr.persist(db.save_answer, S.session_id, last_user, answer_text, trace=(S.turns[-1].get("trace") if S.turns else None))
 
 
 def remember_hs(
@@ -2954,6 +3657,8 @@ def remember_hs(
 def switch_scope(
     choice: str
 ):
+
+    ensure_engine_session()
 
     code = re.sub(
         r"[.\-\s]",
@@ -3035,6 +3740,13 @@ def switch_scope(
     S.show_hs_panel = False
 
 
+WELCOME_MESSAGE = (
+    "Welcome! Ask about any product, HS code, market, buyer or supplier. "
+    "There is no trade scope yet: it is set automatically from your first "
+    "product question and keeps updating as you go."
+)
+
+
 def start_engine_session(
     opening: str
 ):
@@ -3042,11 +3754,23 @@ def start_engine_session(
     S.sid = (
         ENGINE.start()
     )
+    print(f"[NEW ENGINE] session_id={S.get('session_id')} engine_sid={S.sid}")
+
+    # link the engine session to this chat so a resume can reattach to it
+    if S.get("session_id") is not None:
+        db.save_session(S.session_id, engine_sid=S.sid)
 
     ENGINE.inject_memory(
         S.sid,
         build_memory()
     )
+
+    # no opening (new session without a scope): just greet; the first
+    # product question sets the scope through the normal engine flow
+    if not opening:
+        ENGINE.skip_setup(S.sid)
+        push_turn("assistant", WELCOME_MESSAGE)
+        return
 
     try:
 
@@ -3161,6 +3885,32 @@ def begin_with(choice: str):
     start_engine_session(opening)
     S.scope_history = [S.scope_label] if S.scope_label else []
 
+
+def begin_without_scope():
+    """Create a session with no scope and open the chat straight away.
+
+    The first product question sets the scope through the existing engine
+    flow (HS picker / sync_scope), exactly like a scope change mid-chat.
+    """
+    S.hs_code = None
+    S.scope_label = ""
+
+    if S.session_id is None:
+        sid = db.create_session(S.company_id, scope_label="", hs_code="")
+        if sid is None:
+            st.error("That company already has 10 sessions. Delete one first.")
+            S.stage = "session_picker"
+            return
+
+        S.session_id = sid
+        row = db.get_session(sid)
+        S.session_slot = row["slot"] if row else None
+        S.persona = load_persona(sid)
+
+    S.stage = "chat"
+    start_engine_session("")
+    S.scope_history = []
+
 # =========================================================
 # COMPANY AND SESSION PICKERS
 # =========================================================
@@ -3185,6 +3935,7 @@ def open_company(company_id: int):
     S.persona = None
     S.answers = []
     S.turns = []
+    clear_question_ui()
     S.append_queries = []
     S.scope_label = ""
     S.scope_history = []
@@ -3216,10 +3967,11 @@ def resume_session(session_id: int):
     # rebuild the chat window from the stored question/answer pairs
     S.answers = db.get_answers(session_id)
     S.turns = []
+    clear_question_ui()
     for item in S.answers:
         if item.get("question"):
             push_turn("user", item["question"])
-        push_turn("assistant", item["answer"])
+        push_turn("assistant", item["answer"], item.get("trace"))
 
     S.append_queries = [a["question"] for a in S.answers if a.get("question")][-MAX_SESSION_QUERIES:]
     S.options = []
@@ -3231,14 +3983,23 @@ def resume_session(session_id: int):
 
     db.touch_session(session_id)
 
-    # the engine is process memory, so a resumed session always starts a new one
-    S.sid = ENGINE.start()
-    ENGINE.inject_memory(S.sid, build_memory())
-    if S.hs_code:
-        try:
-            ENGINE.set_hs(S.sid, S.hs_code)
-        except Exception:
-            pass
+    # reattach to the stored engine session if it hasn't expired,
+    # otherwise start a fresh one and point it at the saved scope
+    if ENGINE.exists(row.get("engine_sid")):
+        S.sid = row["engine_sid"]
+        ENGINE.inject_memory(S.sid, build_memory())
+    else:
+        S.sid = ENGINE.start()
+        db.save_session(session_id, engine_sid=S.sid)
+        ENGINE.inject_memory(S.sid, build_memory())
+        if S.hs_code:
+            try:
+                ENGINE.set_hs(S.sid, S.hs_code)
+            except Exception:
+                pass
+        else:
+            ENGINE.skip_setup(S.sid)
+    print(f"[RESUME] session_id={session_id} stored={row.get('engine_sid')} using={S.sid}")
 
     S.stage = "chat"
 
@@ -3246,12 +4007,16 @@ def resume_session(session_id: int):
 def page_company_picker():
     S.companies = db.list_companies(S.userid)
     free = db.company_slots_free(S.userid)
+    limit = db.company_limit(S.userid)
+    fixed = limit <= 1            # one-company users can't delete or replace it
 
     _hero(
-        "Your companies",
+        "Your company" if fixed else "Your companies",
+        "Your company keeps its profile and up to 10 separate sessions."
+        if fixed else
         "Each company keeps its own profile and up to 10 separate sessions. "
         "Pick one to carry on, or add another.",
-        f"{len(S.companies)} of 5 used",
+        f"{len(S.companies)} of {limit} used",
     )
 
     if not S.companies:
@@ -3280,8 +4045,8 @@ def page_company_picker():
                     open_company(company["company_id"])
                     st.rerun()
 
-                if st.button("Delete", key=f"delco_{company['company_id']}",
-                             use_container_width=True):
+                if not fixed and st.button("Delete", key=f"delco_{company['company_id']}",
+                                           use_container_width=True):
                     db.delete_company(company["company_id"])
                     S.companies = db.list_companies(S.userid)
                     st.rerun()
@@ -3326,8 +4091,8 @@ def page_company_picker():
             onb_reset_for_retry()
             S.stage = "onboarding"
             st.rerun()
-    else:
-        st.caption("All 5 company slots are in use. Delete one to add another.")
+    elif not fixed:
+        st.caption(f"All {limit} company slots are in use. Delete one to add another.")
 
 
 def page_session_picker():
@@ -3387,20 +4152,22 @@ def page_session_picker():
     if free > 0:
         if st.button(f"+ New session  ·  {free} slot{'s' if free != 1 else ''} free",
                      type="primary", use_container_width=True):
-            # a new session picks its scope first; begin_with creates the row
+            # a new session opens straight into chat with no scope;
+            # the first product question sets it (page_scope is no longer used here)
             S.session_id = None
             S.session_slot = None
             S.old_session = ""
             S.persona = None
             S.answers = []
             S.turns = []
+            clear_question_ui()
             S.append_queries = []
             S.scope_label = ""
             S.scope_history = []
             S.hs_code = None
             S.options = []
             S.candidates = collect_hs_from_memory(build_memory(), HS2_DOMAIN_MAP)
-            S.stage = "scope"
+            begin_without_scope()
             st.rerun()
     else:
         st.caption("All 10 session slots are in use. Delete one to start another.")
@@ -3553,12 +4320,12 @@ def sidebar():
                     marker = " ← current" if i == len(S.scope_history) else ""
                     st.write(f"{i}. {scope_name}{marker}")
 
-        if st.button("⇄ Switch session", use_container_width=True):
+        if st.button("⇄ Switch session", use_container_width=True, disabled=questions_busy(), help=("Wait for the running question to finish, or stop it." if questions_busy() else None)):
             S.sessions = db.list_sessions(S.company_id)
             S.stage = "session_picker"
             st.rerun()
 
-        if st.button("⇄ Change HS / product scope", use_container_width=True):
+        if st.button("⇄ Change HS / product scope", use_container_width=True, disabled=questions_busy(), help=("Wait for the running question to finish, or stop it." if questions_busy() else None)):
             S.show_hs_panel = not S.show_hs_panel
 
         if S.show_hs_panel:
@@ -3573,13 +4340,14 @@ def sidebar():
                         f"HS {c['code']} · {c['domain']}",
                         key=f"sw_{c['code']}",
                         use_container_width=True,
+                        disabled=questions_busy(), help=("Wait for the running question to finish, or stop it." if questions_busy() else None),
                     ):
                         switch_scope(c["code"])
                         st.rerun()
 
                 other = st.text_input("Other code or product", key="sw_other").strip()
 
-                if st.button("Use this scope", key="sw_go", use_container_width=True) and other:
+                if st.button("Use this scope", key="sw_go", use_container_width=True, disabled=questions_busy(), help=("Wait for the running question to finish, or stop it." if questions_busy() else None)) and other:
                     switch_scope(other)
                     st.rerun()
 
@@ -3654,9 +4422,22 @@ def sidebar():
             else:
                 st.caption("No responses captured yet.")
 
+        hs_cache = ENGINE.hs_cache(S.sid) if S.sid else {"company": "", "rows": []}
+        with st.expander(f"🧬 HS cache ({len(hs_cache['rows'])})"):
+            if hs_cache.get("company"):
+                st.caption(f"Company: {hs_cache['company']}")
+            if hs_cache["rows"]:
+                st.dataframe(
+                    pd.DataFrame(hs_cache["rows"]),
+                    use_container_width=True,
+                    hide_index=True,
+                )
+            else:
+                st.caption("No products resolved to HS yet in this session.")
+
         st.divider()
 
-        if st.button("End session & save", type="primary", use_container_width=True):
+        if st.button("End session & save", type="primary", use_container_width=True, disabled=questions_busy(), help=("Wait for the running question to finish, or stop it." if questions_busy() else None)):
             end_session()
             st.rerun()
 
@@ -3666,131 +4447,33 @@ def sidebar():
 # =========================================================
 
 def _draw_chart(spec: dict, rows: list):
+    """Draw one chart from a Prompt C spec and its rows.
 
-    """Draw one chart from a Prompt C spec and its rows."""
-
+    The figure is built by charts.exira_charts.build_figure (no Streamlit inside),
+    so the API can return the exact same chart as JSON via chart_payload().
+    """
     spec = spec or {}
-
     rows = rows or []
-
-    vtype = spec.get("type", "none")
-
-    if vtype == "none" or not rows:
-
+    if spec.get("type", "none") == "none" or not rows:
         return
 
-
-
     df = pd.DataFrame(rows)
-
-    title = spec.get("title")
-
-    x, y = spec.get("x_column"), spec.get("y_column")
-
-    series, trend = spec.get("series_column"), spec.get("trendline_column")
-
-
-
-    if title:
-
-        st.markdown(f"**{title}**")
-
-
+    if spec.get("title"):
+        st.markdown(f"**{spec['title']}**")
 
     try:
-
-        if vtype == "structured_table":
-
-            cols = [c for c in (spec.get("columns") or []) if c in df.columns]
-
-            st.dataframe(df[cols] if cols else df, use_container_width=True)
-
-            return
-
-
-
-        if not x or not y or x not in df.columns or y not in df.columns:
-
-            st.dataframe(df, use_container_width=True)
-
-            return
-
-
-
-        if vtype == "bar_chart":
-
-            if series and series in df.columns:
-
-                st.bar_chart(df.pivot_table(index=x, columns=series,
-
-                                            values=y, aggfunc="sum"))
-
-            else:
-
-                st.bar_chart(df.set_index(x)[y])
-
-
-
-        elif vtype == "line_chart":
-
-            ycols = [y]
-
-            if trend and trend in df.columns:
-
-                ycols.append(trend)
-
-            if series and series in df.columns and not trend:
-
-                st.line_chart(df.pivot_table(index=x, columns=series,
-
-                                             values=y, aggfunc="sum"))
-
-            else:
-
-                st.line_chart(df.set_index(x)[ycols])
-
-
-
-        elif vtype == "scatter_chart":
-
-            st.scatter_chart(df, x=x, y=y,
-
-                             color=series if series in df.columns else None)
-
-
-
-        elif vtype == "pie_chart":
-
-            chart = (
-
-                alt.Chart(df).mark_arc()
-
-                .encode(theta=alt.Theta(f"{y}:Q"),
-
-                        color=alt.Color(f"{x}:N"),
-
-                        tooltip=[x, y])
-
-            )
-
-            st.altair_chart(chart, use_container_width=True)
-
-
-
-        else:
-
-            st.dataframe(df, use_container_width=True)
-
-
-
+        fig = build_figure(spec, rows)
     except Exception as exc:
-
         st.caption(f"Could not draw the chart ({exc}) — showing the data instead.")
+        fig = None
 
-        st.dataframe(df, use_container_width=True)
+    if fig is not None:
+        st.plotly_chart(fig, use_container_width=True, theme=None, config=PLOTLY_CONFIG)
+        return
 
-
-
+    # Table: structured_table, missing columns, or chart failure
+    cols = [c for c in (spec.get("columns") or []) if c in df.columns]
+    st.dataframe(df[cols] if cols else df, use_container_width=True)
 
 
 def _chartable(trace: dict) -> list:
@@ -3853,6 +4536,71 @@ def render_visual(trace: dict):
 
 
 
+def render_thinking(trace: dict):
+
+    """Thinking Layer output: its charts, then a 'Thinking progress' dropdown."""
+
+    results = (trace or {}).get("thinking") or []
+
+    if not results:
+
+        return
+
+    for res in results:
+
+        charts = res.get("charts") or []
+
+        if charts:
+
+            cols = st.columns(len(charts))
+
+            for col, chart in zip(cols, charts):
+
+                with col:
+
+                    _draw_chart(chart.get("visualization"), chart.get("rows"))
+
+        steps = res.get("steps") or []
+
+        label = f"Thinking progress · {len(steps)} step{'s' if len(steps) != 1 else ''}"
+
+        if len(results) > 1 and res.get("task_id"):
+
+            label += f" · {res['task_id']}"
+
+        with st.expander(label):
+
+            if res.get("query"):
+
+                st.markdown(f"**Question:** {res['query']}")
+
+            for step in steps:
+
+                st.markdown(
+                    f"**Step {step.get('n')} · {step.get('tool')} · {step.get('status')}**"
+                )
+
+                st.markdown(f"Sub-question: {step.get('sub_question', '')}")
+
+                if step.get("sql"):
+
+                    st.code(step["sql"], language="sql")
+
+                if step.get("response"):
+
+                    st.write(step["response"])
+
+                if step.get("error"):
+
+                    st.caption(f"Error: {step['error']}")
+
+                st.divider()
+
+            if res.get("stopped_reason"):
+
+                st.caption(f"Stopped: {res['stopped_reason']}")
+
+
 def render_node_details(trace: dict):
 
     """One tab per TRADE node: its question, SQL and rows. Multi-node only."""
@@ -3900,6 +4648,14 @@ def render_node_details(trace: dict):
                     st.markdown("**SQL**")
 
                     st.code(node["sql"], language="sql")
+
+                executed = node.get("executed_sql") or ""
+
+                if executed and executed.strip() != (node.get("sql") or "").strip():
+
+                    st.markdown("**VeloDB optimized + deduped SQL (executed)**")
+
+                    st.code(executed, language="sql")
 
 
 
@@ -3988,6 +4744,48 @@ def render_flow_diagram(flow: dict):
 
 
 
+def render_trade_decisions(flow: dict):
+    """Trade decision per TRADE node: q1 -> TEXT2SQL, or q1 -> sq1, sq2 (questions + route only)."""
+    trade_nodes = [
+        q for q in (flow or {}).get("questions") or []
+        if isinstance(q.get("trade_decision"), dict)
+    ]
+    if not trade_nodes:
+        return
+
+    def tag(route) -> str:
+        route = str(route or "?").upper()
+        colour = {"TEXT2SQL": "#1565c0", "THINKING": "#6a1b9a"}.get(route, "#607d8b")
+        return f"<span style='color:{colour};font-weight:600'>{html.escape(route)}</span>"
+
+    def line(qid: str, route, text: str, indent: bool = False) -> str:
+        pad = "margin-left:1.4rem;" if indent else ""
+        return (
+            f"<div style='{pad}margin-bottom:.35rem'>"
+            f"<code>{html.escape(qid)}</code> &nbsp;{tag(route)}<br>"
+            f"<span style='color:#5a6b7d'>{html.escape(str(text or ''))}</span></div>"
+        )
+
+    st.markdown("**Trade decision**")
+    for node in trade_nodes:
+        decision = node["trade_decision"]
+        qid = str(node.get("id") or "q")
+        question = node.get("text") or node.get("query") or ""
+        subqueries = decision.get("subqueries") or []
+
+        if str(decision.get("decision_type") or "").upper() == "SPLIT" and subqueries:
+            parts = [
+                f"<div style='margin-bottom:.2rem'><code>{html.escape(qid)}</code><br>"
+                f"<span style='color:#5a6b7d'>{html.escape(str(question))}</span></div>"
+            ]
+            for sq in subqueries:
+                sid = f"{qid} \u2192 {sq.get('subquery_id') or 'sq'}"
+                parts.append(line(sid, sq.get("execution_route"), sq.get("query"), indent=True))
+            st.markdown("".join(parts), unsafe_allow_html=True)
+        else:
+            st.markdown(line(qid, decision.get("execution_route"), question), unsafe_allow_html=True)
+
+
 def render_resolution(trace: dict):
     """One collapsed expander under the answer: what was sent, and how it split."""
     trace = trace or {}
@@ -4024,6 +4822,8 @@ def render_resolution(trace: dict):
         elif route:
             st.caption(f"Route: {route}")
 
+        render_trade_decisions(flow)
+
         if res and res.get("unresolved_slots"):
             st.warning("Still open: " + ", ".join(res["unresolved_slots"]))
 
@@ -4046,6 +4846,148 @@ def _debug_html(value):
         '</div>',
         unsafe_allow_html=True,
     )
+
+
+HS_STEP_ICONS = {
+    "HIT": "✅", "MISS": "❌", "SKIPPED": "⏭️", "ERROR": "⚠️",
+    "ASKED": "❓", "IGNORED": "🚫",
+}
+
+
+def _render_hs_step_detail(step: dict):
+    detail = step.get("detail") or {}
+    if not detail:
+        return
+    if detail.get("sql"):
+        st.code(detail["sql"], language="sql")
+    if detail.get("candidates"):
+        st.markdown("**Candidates from company data**")
+        st.dataframe(pd.DataFrame(detail["candidates"]), use_container_width=True, hide_index=True)
+    validator = detail.get("validator") or {}
+    if validator:
+        st.markdown(
+            f"**Sonar validation** · `{validator.get('model', '')}` · status **{validator.get('status', '')}**"
+            + (f" · {validator.get('elapsed_ms')} ms" if validator.get("elapsed_ms") is not None else "")
+        )
+        if validator.get("groups"):
+            st.markdown("Meaning groups")
+            st.dataframe(pd.DataFrame([
+                {
+                    "meaning": g.get("meaning"),
+                    "records": g.get("record_count"),
+                    "hs_codes (top 10)": ", ".join(g.get("hs_codes") or []),
+                    "codes found": g.get("codes_total"),
+                    "chosen": "yes" if g.get("meaning") == validator.get("chosen_group") else "",
+                }
+                for g in validator["groups"]
+            ]), use_container_width=True, hide_index=True)
+            st.caption(
+                f"Chosen by {validator.get('choice_reason') or '—'}"
+                + (f" · context pointed to: {validator['context_group']}" if validator.get("context_group") else "")
+            )
+        if validator.get("kept"):
+            st.markdown("Kept")
+            st.dataframe(pd.DataFrame(validator["kept"]), use_container_width=True, hide_index=True)
+        if validator.get("rejected"):
+            st.markdown("Rejected")
+            st.dataframe(pd.DataFrame(validator["rejected"]), use_container_width=True, hide_index=True)
+        if validator.get("error"):
+            st.error(validator["error"])
+    if detail.get("hs6"):
+        st.markdown(f"**Sonar web lookup** · status **{detail.get('status', '')}**")
+        if detail.get("interpretation"):
+            st.caption(f"Interpreted as: {detail['interpretation']}")
+        st.dataframe(pd.DataFrame(detail["hs6"]), use_container_width=True, hide_index=True)
+    if detail.get("removed_other_product_codes"):
+        st.caption("Removed (codes of other products in this question): " + ", ".join(
+            f"{r['code']} → {r['belongs_to']}" for r in detail["removed_other_product_codes"]
+        ))
+    if step.get("step") == "WEB" and detail.get("error") and not detail.get("hs6"):
+        st.error(detail["error"])
+    if detail.get("domains"):
+        st.markdown("**HS domains**")
+        st.dataframe(pd.DataFrame(
+            [d if isinstance(d, dict) else {"domain": d} for d in detail["domains"]]
+        ), use_container_width=True, hide_index=True)
+    if detail.get("matched_items"):
+        st.caption("Profile items: " + "; ".join(detail["matched_items"]))
+    if detail.get("meanings"):
+        st.markdown("**Cached meanings**")
+        st.dataframe(pd.DataFrame([
+            {
+                "meaning": m.get("meaning"),
+                "hs_codes": ", ".join(m.get("hs_codes") or []),
+                "records": m.get("record_count"),
+                "default": "yes" if m.get("meaning") == detail.get("default") else "",
+            }
+            for m in detail["meanings"]
+        ]), use_container_width=True, hide_index=True)
+        sonar = detail.get("sonar") or {}
+        if sonar:
+            st.caption(f"Sonar choice: {sonar.get('choice')} — {sonar.get('reason') or sonar.get('error') or ''}")
+
+
+def render_hs_resolution(trace: dict):
+    """HS resolution section: how each product got its HS codes."""
+    resolutions = (trace or {}).get("hs_resolutions") or []
+    if not resolutions:
+        return
+    n_products = sum(len(r.get("products") or []) for r in resolutions)
+    with st.expander(f"HS resolution · {n_products} product{'s' if n_products != 1 else ''}"):
+        for idx, res in enumerate(resolutions):
+            if len(resolutions) > 1:
+                st.markdown(f"**Question:** {res.get('question') or res.get('query') or ''}")
+            meta = [
+                f"Company: {res.get('company') or '—'}",
+                f"Window: {' → '.join(res.get('window') or [])}",
+                "Route: " + (res.get("route") or "TEXT2SQL"),
+            ]
+            st.caption(" · ".join(meta))
+
+            parse = res.get("explicit_parse") or {}
+            if parse.get("items"):
+                st.markdown("**Explicit HS in the question**")
+                st.dataframe(pd.DataFrame([
+                    {"text": i.get("text"), "codes": ", ".join(i.get("codes") or []),
+                     "label": i.get("label") or "", "exact": "yes" if i.get("exact") else ""}
+                    for i in parse["items"]
+                ]), use_container_width=True, hide_index=True)
+            notes = []
+            if parse.get("hs_only"):
+                notes.append("HS-only codes: " + ", ".join(parse["hs_only"]))
+            if parse.get("wrappers"):
+                notes.append("Ignored wrapper phrases: " + "; ".join(parse["wrappers"]))
+            if res.get("dropped"):
+                notes.append("Not physical goods (no HS): " + "; ".join(res["dropped"]))
+            if res.get("ignored"):
+                notes.append("Over the cap (word match only): " + "; ".join(res["ignored"]))
+            for n in notes:
+                st.caption(n)
+
+            summary = [
+                {
+                    "product": p.get("product"),
+                    "status": p.get("status"),
+                    "meaning": p.get("meaning") or "",
+                    "hs_codes": ", ".join(p.get("final_codes") or []),
+                    "source": p.get("source") or "",
+                }
+                for p in res.get("products") or []
+            ]
+            if summary:
+                st.dataframe(pd.DataFrame(summary), use_container_width=True, hide_index=True)
+
+            for p in res.get("products") or []:
+                st.markdown(f"**{p.get('product')}**")
+                for step in p.get("steps") or []:
+                    icon = HS_STEP_ICONS.get(step.get("outcome"), "•")
+                    note = f" — {step['note']}" if step.get("note") else ""
+                    st.markdown(f"{icon} `{step.get('step')}` {step.get('outcome')}{note}")
+                    if step.get("detail"):
+                        with st.container(border=True):
+                            _render_hs_step_detail(step)
+            if idx < len(resolutions) - 1:
+                st.divider()
 
 
 def render_trace(trace: dict):
@@ -4078,7 +5020,7 @@ def render_trace(trace: dict):
                 "rows_returned": len(rows),
                 "has_error": bool(trace.get("error")),
             }
-            _debug_html(overview)
+            #_debug_html(overview)
 
             if parts.get("interpretation_summary"):
                 st.markdown('<div class="exira-debug-heading">Interpretation</div>', unsafe_allow_html=True)
@@ -4093,9 +5035,16 @@ def render_trace(trace: dict):
 
         with tabs[1]:
             if trace.get("sql"):
-                _debug_html(trace["sql"])
+                st.markdown('<div class="exira-debug-heading">SQL from Prompt A</div>', unsafe_allow_html=True)
+                st.code(trace["sql"], language="sql", wrap_lines=True)   # built-in copy button
             else:
                 st.caption("No SQL attached to this response.")
+
+            # What VeloDB actually ran: optimizer + coverage dedupe (one copy per shipment).
+            executed = trace.get("executed_sql") or ""
+            if executed and executed.strip() != (trace.get("sql") or "").strip():
+                st.markdown('<div class="exira-debug-heading">VeloDB optimized + deduped SQL (executed)</div>', unsafe_allow_html=True)
+                st.code(executed, language="sql", wrap_lines=True)       # built-in copy button
 
         with tabs[2]:
             if rows:
@@ -4105,15 +5054,208 @@ def render_trace(trace: dict):
 
         with tabs[3]:
             if trace.get("visualization"):
-                _debug_html(trace["visualization"])
+                pass
+                #_debug_html(trace["visualization"])
             else:
                 st.caption("No visualization specification returned.")
 
         with tabs[4]:
             if trace.get("prompt_c_raw"):
-                _debug_html(str(trace["prompt_c_raw"])[:4000])
+                pass
+                #_debug_html(str(trace["prompt_c_raw"])[:4000])
             else:
                 st.caption("No Prompt C raw output attached.")
+
+
+# =========================================================
+# QUESTION RUNS: stop, queue, progress checklist
+# =========================================================
+#
+# One question runs in a worker thread (question_runner.py) and QUEUE_LIMIT more
+# can wait behind it. A run only lands in the chat, the queries, the captured
+# answers, the persona and the database when it finishes. Stop throws it away.
+
+STEPPER_CSS = """
+<style>
+.exira-steps{list-style:none;margin:.1rem 0 0;padding:0}
+.exira-steps li{display:flex;align-items:center;gap:.55rem;font-size:.92rem;padding:.18rem 0;color:#9a9ca3}
+.exira-steps li.done{color:#2E7D4F}
+.exira-steps li.current{color:inherit;font-weight:500}
+.exira-steps .ico{width:1.05rem;height:1.05rem;flex:0 0 1.05rem;display:inline-flex;align-items:center;justify-content:center;font-size:.8rem}
+.exira-steps li.pending .ico{border:1.5px solid #c9cbd0;border-radius:50%}
+.exira-steps li.done .ico{background:#2E7D4F;color:#fff;border-radius:50%}
+.exira-steps li.current .ico{border:2px solid #d9dce1;border-top-color:#1F7A8C;border-radius:50%;animation:exira-spin .8s linear infinite}
+@keyframes exira-spin{to{transform:rotate(360deg)}}
+.exira-steps-meta{font-size:.75rem;color:#9a9ca3;margin-top:.35rem}
+.exira-stopped-q{color:#9a9ca3;text-decoration:line-through;text-decoration-color:#c9cbd0}
+.exira-stopped-note{font-size:.75rem;color:#9a9ca3;margin-top:.2rem}
+.exira-queue-kicker{font-size:.72rem;text-transform:uppercase;letter-spacing:.04em;color:#9a9ca3}
+[data-testid="stSidebar"] button:disabled{opacity:.4;cursor:not-allowed}
+</style>
+"""
+
+
+def _current_job():
+    return S.get("ui_job")
+
+
+def _question_queue() -> list:
+    return S.setdefault("ui_queue", [])
+
+
+def _awaiting_user() -> bool:
+    """The last answer is waiting on an HS pick, a clarification or a confirm."""
+    return bool(S.selecting or S.pending_clarify or S.pending_confirm)
+
+
+def questions_busy() -> bool:
+    return _current_job() is not None or bool(S.get("ui_queue"))
+
+
+def _run_question(job):
+    """Worker-thread body: exactly what the old synchronous path did."""
+    if job.push_user:
+        push_turn("user", job.text)
+    handle_message(job.text, from_list=job.from_list)
+
+
+def _start_question(text: str, from_list: bool = False, push_user: bool = True):
+    kind = "answer" if (S.selecting or S.pending_clarify) else "question"
+    ensure_engine_session()          # a fresh engine session is not part of the run
+    job = qr.Job(text, from_list=from_list, push_user=push_user, kind=kind)
+    S.ui_job = qr.start(job, _run_question,
+                        keys=APP_STATE_KEYS, shallow=SHALLOW_STATE_KEYS)
+
+
+def submit_question(text: str, from_list: bool = False, push_user: bool = True) -> bool:
+    """Run now, or queue behind the running question. False when the queue is full."""
+    text = (text or "").strip()
+    if not text:
+        return False
+    item = {"text": text, "from_list": from_list, "push_user": push_user}
+    queue = _question_queue()
+
+    # An HS pick / clarification answer goes straight in: it resumes the paused
+    # question, and anything queued waits for that to finish.
+    if _current_job() is None and (_awaiting_user() or not queue):
+        _start_question(**item)
+        return True
+
+    if len(queue) >= QUEUE_LIMIT:
+        st.toast("One question is already waiting. Wait for this answer or stop it.")
+        return False
+
+    queue.append(item)
+    return True
+
+
+def pump_questions():
+    """UI thread, top of every chat run: fold in a finished run, start the next."""
+    job = _current_job()
+    if job is not None and job.status != "running":
+        S.ui_job = None
+        qr.commit(job, keys=APP_STATE_KEYS)
+        if job.status == "failed":
+            push_turn("assistant", f"Error: {job.error}")
+        for message in job.warnings:
+            st.toast(message)
+        job = None
+
+    if job is None and _question_queue() and not _awaiting_user():
+        _start_question(**_question_queue().pop(0))
+
+
+def stop_question():
+    job = _current_job()
+    if job is None:
+        return
+    qr.stop(job)
+    S.ui_job = None
+    S.setdefault("ui_stopped", []).append(
+        {"session_id": S.session_id, "at": len(S.turns), "text": job.text}
+    )
+
+
+def clear_question_ui():
+    """New or reopened chat: drop display-only stop notes and the queue."""
+    S.ui_stopped = []
+    S.ui_queue = []
+
+
+def _stopped_notes_at(position: int) -> list:
+    return [
+        n for n in (S.get("ui_stopped") or [])
+        if n.get("session_id") == S.session_id and n.get("at") == position
+    ]
+
+
+def render_stopped(note: dict):
+    with st.chat_message("user", avatar="👤"):
+        st.markdown(
+            f'<div class="exira-stopped-q">{html.escape(note["text"])}</div>'
+            '<div class="exira-stopped-note">■ Stopped · not saved</div>',
+            unsafe_allow_html=True,
+        )
+
+
+def _stepper_html(job) -> str:
+    icons = {"done": "✓", "current": "", "pending": ""}
+    items = "".join(
+        f'<li class="{s["state"]}"><span class="ico">{icons[s["state"]]}</span>'
+        f'{html.escape(s["label"])}</li>'
+        for s in job.view()
+    )
+    seconds = int(job.elapsed())
+    return (
+        STEPPER_CSS
+        + f'<ol class="exira-steps">{items}</ol>'
+        + f'<div class="exira-steps-meta">{seconds // 60:02d}:{seconds % 60:02d}</div>'
+    )
+
+
+@st.fragment(run_every=0.75)
+def live_question():
+    """Redraws only the running question, so the rest of the page stays usable."""
+    job = _current_job()
+    if job is None:
+        return
+    if job.status != "running":
+        st.rerun()                   # whole page: commit and show the answer
+        return
+
+    with st.chat_message("user", avatar="👤"):
+        st.write(job.text)
+
+    with st.chat_message("assistant", avatar="🤖"):
+        left, right = st.columns([6, 1], vertical_alignment="top")
+        with left:
+            st.markdown(_stepper_html(job), unsafe_allow_html=True)
+        with right:
+            if st.button("■ Stop", key=f"stop_{job.id}",
+                         help="Stop this question. Nothing from it is saved."):
+                stop_question()
+                st.rerun()
+
+
+def render_queue():
+    queue = _question_queue()
+    if not queue:
+        return
+    held = _awaiting_user() and _current_job() is None
+    kicker = "On hold · answer the question above first" if held else "Up next"
+    for i, item in enumerate(list(queue)):
+        with st.container(border=True):
+            left, right = st.columns([6, 1], vertical_alignment="center")
+            left.markdown(
+                STEPPER_CSS
+                + f'<div class="exira-queue-kicker">{kicker}</div>'
+                + html.escape(item["text"]),
+                unsafe_allow_html=True,
+            )
+            if right.button("Remove", key=f"rmq_{i}_{abs(hash(item['text'])) % 10**8}"):
+                if i < len(queue):
+                    queue.pop(i)
+                st.rerun()
 
 
 # =========================================================
@@ -4121,6 +5263,7 @@ def render_trace(trace: dict):
 # =========================================================
 
 def page_chat():
+    pump_questions()
     sidebar()
 
     _hero(
@@ -4135,10 +5278,13 @@ def page_chat():
             "Run `python -m pip install plotly` for the premium chart renderer."
         )
 
-    for turn in S.turns:
+    for position, turn in enumerate(S.turns):
+        for note in _stopped_notes_at(position):
+            render_stopped(note)
+
         if turn["role"] == "system":
             st.markdown(
-                '<div style="text-align:center;color:#71849b;font-size:.73rem;margin:.45rem 0;">'
+                '<div style="text-align:center;color:#808185;font-size:.73rem;margin:.45rem 0;">'
                 f'— {html.escape(str(turn["content"]))} —'
                 '</div>',
                 unsafe_allow_html=True,
@@ -4150,25 +5296,38 @@ def page_chat():
         with st.chat_message(turn["role"], avatar=avatar):
             if turn["role"] == "assistant":
                 st.markdown(turn["content"])
+                elapsed = (turn.get("trace") or {}).get("elapsed_s") if isinstance(turn.get("trace"), dict) else None
+                if elapsed is not None:
+                    st.caption(f"⏱ {int(elapsed) // 60:02d}:{int(elapsed) % 60:02d}")
                 render_visual(turn.get("trace"))
+                render_thinking(turn.get("trace"))
                 render_node_details(turn.get("trace"))
                 render_resolution(turn.get("trace"))
                 render_trace(turn.get("trace"))
+                render_hs_resolution(turn.get("trace"))
             else:
                 st.write(turn["content"])
 
-    if S.pending_clarify:
+    for note in _stopped_notes_at(len(S.turns)):
+        render_stopped(note)
+
+    running = _current_job() is not None
+    if running:
+        live_question()
+    render_queue()
+
+    if S.pending_clarify and not running:
         with st.container(border=True):
             st.markdown("**Pick one, or type your own answer below**")
             st.markdown("<div class='clarify-zone'>", unsafe_allow_html=True)
             for i, opt in enumerate(S.pending_clarify["options"], 1):
                 if st.button(f"{i}.  {opt}", key=f"clar_{len(S.turns)}_{i}",
                              use_container_width=True):
-                    S.pending_input = (opt, False)
+                    submit_question(opt, from_list=False, push_user=False)
                     st.rerun()
             st.markdown("</div>", unsafe_allow_html=True)
 
-    if S.options and not S.pending_clarify:
+    if S.options and not S.pending_clarify and not running:
         st.markdown(
             '<div class="suggest-title">'
             + ("Select an HS domain" if S.selecting else "Suggested next questions")
@@ -4183,42 +5342,32 @@ def page_chat():
                 key=f"opt_{len(S.turns)}_{i}",
                 use_container_width=True,
             ):
-                push_turn("user", opt)
-                S.pending_input = (opt, not S.selecting)
+                submit_question(opt, from_list=not S.selecting, push_user=True)
                 st.rerun()
 
-    if S.selecting:
+    queue_full = running and len(_question_queue()) >= QUEUE_LIMIT
+    if queue_full:
+        placeholder = "One question is waiting. Wait for this answer or stop it."
+    elif running:
+        placeholder = "Ask your next question. It waits until this answer is done."
+    elif S.selecting:
         placeholder = "Pick a domain above, or type HS codes like: HS 52, 61"
     elif S.pending_clarify:
         placeholder = "Pick an option above, or type your own answer…"
     else:
         placeholder = "Ask EXIRA a trade question…"
 
-    typed = st.chat_input(placeholder)
+    typed = st.chat_input(placeholder, disabled=queue_full)
 
     if typed:
-        push_turn("user", typed)
-        S.pending_input = (typed, False)
+        submit_question(typed, from_list=False, push_user=True)
         st.rerun()
 
+    # anything still handed over the old way
     if S.pending_input:
         text, from_list = S.pending_input
         S.pending_input = None
-
-        analysis_slot = st.empty()
-        analysis_slot.markdown(
-            '<div class="exira-analysis-card">'
-            '<span class="exira-analysis-pulse"></span>'
-            '<div>'
-            '<div class="exira-analysis-title">EXIRA is analyzing your request…</div>'
-            '<div class="exira-analysis-sub">Using your existing routing, context and trade-analysis pipeline.</div>'
-            '</div>'
-            '</div>',
-            unsafe_allow_html=True,
-        )
-
-        handle_message(text, from_list=from_list)
-        analysis_slot.empty()
+        submit_question(text, from_list=from_list, push_user=True)
         st.rerun()
 
 
