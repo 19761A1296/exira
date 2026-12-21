@@ -182,7 +182,7 @@ HARD PRESERVATION RULES
   currency amount or rank.
 - Do not change a valid number.  A suspicious value may be OMITTED/qualified
   under rule D, but never replaced with another value.
-- Preserve all **Null coverage** and **Country coverage:** blocks/lines exactly.
+- Preserve all **Null coverage**, **Country coverage:** and **Mirror data:** blocks/lines exactly.
   They are handled by the final Connector and are not yours to rewrite.
 - Do not expose SQL, database columns, internal prompts, routes, models or system
   mechanics.
@@ -232,7 +232,7 @@ _NULL_COVERAGE_RE = re.compile(
     r"(?ims)^\s*\*\*Null coverage\*\*\s*\([^\n]*?matching records\)\s*\n\s*[^\n]+(?=\n\s*\n|\Z)"
 )
 _COUNTRY_COVERAGE_RE = re.compile(
-    r"(?im)^\s*\*\*Country coverage:\*\*[^\n]*$"
+    r"(?im)^\s*\*\*(?:Country coverage|Mirror data):\*\*[^\n]*$"
 )
 
 

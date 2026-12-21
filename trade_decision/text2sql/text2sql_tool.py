@@ -205,7 +205,7 @@ This runtime block is authoritative and MUST agree with Prompt A/B. Preserve bus
 - REGR_SLOPE / REGR_INTERCEPT are supported; REGR_R2 is not. Derive r2 with guarded CORR/VAR_POP when required.
 - COUNT_IF is unavailable; use SUM(CASE WHEN condition THEN 1 ELSE 0 END).
 - Use CONCAT(...) for concatenation and GROUP_CONCAT for string aggregation. Do not use || or LISTAGG.
-- HS_CODE is a clean digit-only VARCHAR in production. Preserve leading zeros and filter the physical hs_code directly; never wrap hs_code in REGEXP_REPLACE/REPLACE, SUBSTR, LEFT, or casts for filtering. Sanitize only user-provided HS text before SQL. Treat every supplied HS digit string as a hierarchical prefix by default, regardless of length: use direct hs_code LIKE '<code>%' predicates and OR them for multiple codes. Use equality only when the current user wording explicitly says exact HS / exact HS code. Never infer exactness from digit length.
+- HS_CODE is a clean digit-only VARCHAR in production. Preserve leading zeros and filter the physical hs_code directly; never wrap hs_code in REGEXP_REPLACE/REPLACE, SUBSTR, LEFT, or casts for filtering. Sanitize only user-provided HS text before SQL. Choose the operator by digit length: codes with 6 or more digits use exact equality with no LIKE and no % (hs_code = '<code>', or hs_code IN ('<code1>','<code2>') for several); 2-5 digit chapters/headings use a direct prefix hs_code LIKE '<code>%'. OR them together for a mixed list. A shorter code the current user explicitly calls exact HS also uses equality.
 - PRODUCT_DESCRIPTION_NORM is the ONLY product-description column allowed for Text2SQL. It is already uppercase, whitespace-clean, and special-character-normalized. Raw product_description may exist physically but MUST NOT be referenced by generated SQL.
 - Product matching uses exact substring plus a token-level NGRAM_SEARCH fallback for ASCII product tokens of length >= 4. The fuzzy branch MUST use tokens directly from SPLIT_BY_STRING(td.product_description_norm, ' '), never REGEXP_REPLACE/UPPER/TRIM around the stored column and never whole-description NGRAM_SEARCH. The canonical threshold is 0.80 with a token-length difference of at most 2 characters. REGEXP_EXTRACT_ALL must NOT be used as the ARRAY source on this production cluster.
 - ARRAY_COUNT, SPLIT_BY_STRING, CHAR_LENGTH, ABS, and NGRAM_SEARCH(text, pattern, 2) are permitted for that canonical product predicate.
@@ -234,7 +234,7 @@ from trade_decision.session_store import STORE as SESSION_STORE, SessionBusy
 from hs_layer import hs_resolver
 from trade_decision.text2sql.velodb_sql_optimizer import optimize_velodb_sql
 from trade_decision.text2sql.null_coverage import run_null_coverage
-from trade_decision.text2sql.coverage.coverage_dedupe import dedupe_sql, run_country_coverage
+from trade_decision.text2sql.coverage.coverage_dedupe import dedupe_sql, run_country_coverage, run_mirror_data_note
 
 # =========================================================
 # REQUEST MODELS
@@ -503,6 +503,29 @@ def build_canonical_product_match_sql(product_term: str, alias: str = "td") -> s
     # exact/fuzzy token match. This keeps required product words conjunctive.
     return f"({exact_phrase} OR ({' AND '.join(token_predicates)}))"
 
+# HS codes with this many digits or more are matched exactly (= / IN), never with LIKE.
+HS_EXACT_MIN_DIGITS = 6
+
+
+def _hs_is_exact(code: str, exact_set: Optional[set] = None) -> bool:
+    return len(code) >= HS_EXACT_MIN_DIGITS or code in (exact_set or set())
+
+
+def _hs_predicate(col: str, codes: List[str], exact_set: Optional[set] = None) -> str:
+    """One predicate for a list of clean HS codes: exact codes as = / IN, the rest as LIKE 'x%'."""
+    exact = [c for c in codes if _hs_is_exact(c, exact_set)]
+    prefix = [c for c in codes if c not in exact]
+    parts: List[str] = []
+    if len(exact) == 1:
+        parts.append(f"{col} = '{exact[0]}'")
+    elif exact:
+        parts.append(f"{col} IN (" + ", ".join(f"'{c}'" for c in exact) + ")")
+    parts.extend(f"{col} LIKE '{c}%'" for c in prefix)
+    if not parts:
+        return "1 = 1"
+    return parts[0] if len(parts) == 1 else "(" + " OR ".join(parts) + ")"
+
+
 def build_canonical_hs_scope_sql(
     hs_codes: List[str],
     alias: str = "td",
@@ -510,9 +533,9 @@ def build_canonical_hs_scope_sql(
 ) -> str:
     """Build the authoritative HS predicate for clean digit-only VARCHAR hs_code.
 
-    Default semantics are hierarchical prefix matching for every supplied HS digit string,
-    including 8/10/12+ digit national extensions. Equality is used only when the CURRENT
-    query explicitly says "exact HS" / "exact HS code" for that code.
+    Operator by digit length: codes with HS_EXACT_MIN_DIGITS (6) or more digits use
+    exact equality (no LIKE, no %); shorter chapters/headings use a prefix LIKE.
+    A shorter code the CURRENT query explicitly calls "exact HS" also uses equality.
     """
     codes = [c for c in [normalize_hs_token(x) for x in (hs_codes or [])] if c]
     codes = sorted(set(codes))
@@ -521,13 +544,7 @@ def build_canonical_hs_scope_sql(
     exact_set = {
         c for c in [normalize_hs_token(x) for x in (exact_hs_codes or [])] if c
     }
-    parts = []
-    for code in codes:
-        if code in exact_set:
-            parts.append(f"{alias}.hs_code = {_sql_string_literal(code)}")
-        else:
-            parts.append(f"{alias}.hs_code LIKE {_sql_like_prefix(code)}")
-    return parts[0] if len(parts) == 1 else "(" + " OR ".join(parts) + ")"
+    return _hs_predicate(f"{alias}.hs_code", codes, exact_set)
 
 def trim_json_for_memory(value: Any, max_list_items: int = RESULT_ROWS_MEMORY_LIMIT, max_str_len: int = 5000) -> Any:
     if isinstance(value, str):
@@ -620,13 +637,13 @@ def safe_fallback_followups(session: Dict[str, Any], exclude_questions: Optional
     if session["active_focus"].get("hs_code") and not str(p).lower().startswith("hs"):
         p = f"HS {p}"
     candidates = [
-        f"Who are the top buyers of {p} in the last 24 months?",
-        f"Which countries are showing increasing demand for {p} in the last 24 months?",
+        f"Who are the top buyers of {p} in the last 12 months?",
+        f"Which countries are showing increasing demand for {p} in the last 12 months?",
         f"Which markets have low competition for {p} in the last 12 months?",
-        f"Which buyers pay premium prices for {p} in the last 24 months?",
+        f"Which buyers pay premium prices for {p} in the last 12 months?",
         f"Which month does demand for {p} usually peak over the last 36 months?",
-        f"What is the average price of {p} in the last 24 months?",
-        f"Which ports are most active for {p} in the last 24 months?",
+        f"What is the average price of {p} in the last 12 months?",
+        f"Which ports are most active for {p} in the last 12 months?",
         f"Who are the new buyers of {p} in the last 12 months?",
     ]
     banned = {normalize_question_key(q) for q in get_last_6_followups_shown(session)}
@@ -1806,17 +1823,34 @@ def _rewrite_hs_prefix_in_to_like(match: re.Match) -> str:
 
 
 def _rewrite_literal_hs_exactness(sql: str, exact_codes: Optional[List[str]] = None) -> str:
-    """Enforce prefix-by-default semantics for literal hs_code equality/IN filters."""
+    """Enforce the HS operator by digit length on literal hs_code filters.
+
+    6+ digit codes -> hs_code = '<code>' (LIKE '<code>%' / '%<code>%' become equality);
+    shorter codes  -> hs_code LIKE '<code>%' (unless the user asked for exact HS).
+    """
     exact_set = {c for c in [normalize_hs_token(x) for x in (exact_codes or [])] if c}
     s = sql or ""
 
     eq_re = re.compile(r"(?i)(?P<col>(?:[A-Za-z_][A-Za-z0-9_]*\.)?hs_code)\s*=\s*'(?P<code>\d{1,18})'")
     def repl_eq(m: re.Match) -> str:
         code = normalize_hs_token(m.group("code"))
-        if not code or code in exact_set:
+        if not code or _hs_is_exact(code, exact_set):
             return m.group(0)
         return f"{m.group('col')} LIKE '{code}%'"
     s = eq_re.sub(repl_eq, s)
+
+    # hs_code LIKE '100610%' / LIKE '%100610%' / LIKE '%1006%'
+    like_re = re.compile(
+        r"(?i)(?P<col>(?:[A-Za-z_][A-Za-z0-9_]*\.)?hs_code)\s+LIKE\s+'(?P<lead>%?)(?P<code>\d{1,18})(?P<trail>%?)'"
+    )
+    def repl_like(m: re.Match) -> str:
+        code = normalize_hs_token(m.group("code"))
+        if not code:
+            return m.group(0)
+        if _hs_is_exact(code, exact_set):
+            return f"{m.group('col')} = '{code}'"
+        return f"{m.group('col')} LIKE '{code}%'"
+    s = like_re.sub(repl_like, s)
 
     in_re = re.compile(r"(?is)(?P<col>(?:[A-Za-z_][A-Za-z0-9_]*\.)?hs_code)\s+IN\s*\((?P<items>[^)]*)\)")
     def repl_in(m: re.Match) -> str:
@@ -1825,16 +1859,14 @@ def _rewrite_literal_hs_exactness(sql: str, exact_codes: Optional[List[str]] = N
         residue = re.sub(r"'([0-9]{1,18})'", "", m.group("items"))
         if not quoted or re.sub(r"[\s,]", "", residue):
             return m.group(0)
-        parts = []
+        codes = []
         for raw in quoted:
             code = normalize_hs_token(raw)
             if not code:
                 return m.group(0)
-            if code in exact_set:
-                parts.append(f"{m.group('col')} = '{code}'")
-            else:
-                parts.append(f"{m.group('col')} LIKE '{code}%'")
-        return parts[0] if len(parts) == 1 else "(" + " OR ".join(parts) + ")"
+            if code not in codes:
+                codes.append(code)
+        return _hs_predicate(m.group("col"), codes, exact_set)
     return in_re.sub(repl_in, s)
 
 _LIKE_CONCAT_LITERALS_RE = re.compile(
@@ -1898,8 +1930,7 @@ def enforce_static_velodb_sql_contract(sql: str, user_query: str = "") -> str:
     )
     s = hs_prefix_in_re.sub(_rewrite_hs_prefix_in_to_like, s)
 
-    # Prefix is the default even for long national tariff codes; equality survives only
-    # when the CURRENT user explicitly requested exact HS semantics.
+    # HS operator by digit length: 6+ digits -> = / IN, shorter -> LIKE '<code>%'.
     s = _rewrite_literal_hs_exactness(s, extract_exact_hs_codes(user_query))
 
     # Collapse LIKE CONCAT('%', 'X', '%') / CONCAT('X', '%') / CONCAT('%', 'X') into a plain
@@ -2109,6 +2140,10 @@ def execute_prompt_pipeline(final_query_text: str) -> Dict[str, Any]:
                 country_cov = run_country_coverage(sql_to_run)
                 dbg("COUNTRY COVERAGE", {k: v for k, v in country_cov.items() if k != "note"})
                 dbg("COUNTRY COVERAGE NOTE", country_cov.get("note") or "-")
+                # Mirror-data line: any country in the SQL or the result rows that has
+                # no own customs data (missing from the coverage JSON, or []).
+                mirror_cov = run_mirror_data_note(sql_to_run, rows, cols)
+                dbg("MIRROR DATA NOTE", mirror_cov.get("note") or "-")
                 dbg("FINAL JSON", {"narrative": narrative, "visualization": visualization})
                 dbg("ANSWER", narrative)
                 return {
@@ -2118,6 +2153,8 @@ def execute_prompt_pipeline(final_query_text: str) -> Dict[str, Any]:
                     "null_coverage_note": null_cov.get("note") or "",
                     "country_coverage": {k: v for k, v in country_cov.items() if k != "note"},
                     "country_coverage_note": country_cov.get("note") or "",
+                    "mirror_data": {k: v for k, v in mirror_cov.items() if k != "note"},
+                    "mirror_data_note": mirror_cov.get("note") or "",
                     "visualization": visualization,
                     "sql": sql_to_run,
                     # What VeloDB actually ran: optimizer + coverage dedupe applied.
@@ -2261,8 +2298,8 @@ def handle_pending_domain_selection(req: ChatRequest, session: Dict[str, Any], p
         if pending_domain.get("setup_only") or not original_query or normalize_product_key(original_query) == normalize_product_key(product_term):
             session["state"] = STATE_IDLE
             followups = [
-                f"Who are the top buyers of {product_term} in the last 24 months?",
-                f"Which countries are showing increasing demand for {product_term} in the last 24 months?",
+                f"Who are the top buyers of {product_term} in the last 12 months?",
+                f"Which countries are showing increasing demand for {product_term} in the last 12 months?",
                 f"Which month does demand for {product_term} usually peak over the last 36 months?",
             ]
             store_followups(session, followups)
@@ -2450,8 +2487,8 @@ def _chat_impl(req: ChatRequest, session: Dict[str, Any]):
             assistant_text = f"Got it. I’ll focus on HS: {label}"
             append_turn(session, "assistant", assistant_text)
             followups = [
-                f"Who are the top buyers of HS {label} in the last 24 months?",
-                f"Which countries are showing increasing demand for HS {label} in the last 24 months?",
+                f"Who are the top buyers of HS {label} in the last 12 months?",
+                f"Which countries are showing increasing demand for HS {label} in the last 12 months?",
                 f"Which month does demand for HS {label} usually peak over the last 36 months?",
             ]
             store_followups(session, followups)
@@ -2469,8 +2506,8 @@ def _chat_impl(req: ChatRequest, session: Dict[str, Any]):
             assistant_text = f"Got it. I’ll focus on: {product_term}"
             append_turn(session, "assistant", assistant_text)
             followups = [
-                f"Who are the top buyers of {product_term} in the last 24 months?",
-                f"Which countries are showing increasing demand for {product_term} in the last 24 months?",
+                f"Who are the top buyers of {product_term} in the last 12 months?",
+                f"Which countries are showing increasing demand for {product_term} in the last 12 months?",
                 f"Which month does demand for {product_term} usually peak over the last 36 months?",
             ]
             store_followups(session, followups)
@@ -2863,7 +2900,8 @@ def _confirm_impl(session_id: str, session: Dict[str, Any], decision: str):
     # (not to history / Prompt C), null coverage first, then country coverage.
     null_note = (result.get("null_coverage_note") or "").strip()
     country_note = (result.get("country_coverage_note") or "").strip()
-    shown = "\n\n".join(part for part in (narrative, null_note, country_note) if part)
+    mirror_note = (result.get("mirror_data_note") or "").strip()      # always last
+    shown = "\n\n".join(part for part in (narrative, null_note, country_note, mirror_note) if part)
     messages = [msg_answer(shown, data=trace)]
     if followups:
         messages.append(msg_followup(followups, title="Follow-up questions:"))

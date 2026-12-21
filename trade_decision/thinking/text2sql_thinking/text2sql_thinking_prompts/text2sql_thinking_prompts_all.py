@@ -100,7 +100,7 @@ High-level rules:
 
 6. Core defaults
 Prompt A generally assumes:
-- last 24 completed months as default time window
+- last 12 completed months as default time window
 - trade value as default metric
 - top 10 for open discovery rankings
 - top 1 for winner-style questions like “which is highest/best”
@@ -1018,7 +1018,7 @@ Explicit year + relative phrase
 Main period from explicit year. “last year/previous year” is relative to that main period (calendar-year shift if main period is calendar year; rolling shift if main period is rolling).
 
 No timeframe mentioned
-Default to rolling 24 completed months ending at anchor.
+Default to rolling 12 completed months ending at anchor.
 Exception: if user explicitly says all-time/overall/entire dataset/since beginning → no SHIPPING_DATE filter.
 
 Named months (CRITICAL)
@@ -1341,7 +1341,7 @@ Meaning: Entity-level newness (NOT buyer–seller pair onboarding unless user ex
 Use entity_norm = entity_column directly; stored entity values are already uppercase and whitespace-clean. Exclude NULL/blank. Never use DECL_NO.
 
  2) Time window
-Use Timeline Engine. If none specified → rolling 24 completed months ending at Anchor.
+Use Timeline Engine. If none specified → rolling 12 completed months ending at Anchor.
 
  3) Scope (must match for active + history)
 Apply the same resolved filters to both checks (product/HS, geo, direction, ports, explicit entity filters, name validity), except:

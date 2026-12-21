@@ -345,6 +345,15 @@ COUNTRY COVERAGE LINE (CRITICAL)
 - When several sub-questions carry country coverage lines, keep one line per
   sub-question and name its scope briefly; drop exact duplicates.
 
+MIRROR DATA LINE (CRITICAL)
+- A trade answer may also end with a line such as:
+      **Mirror data:** India and China do not report their own customs data, so their
+      figures here come only from partner countries' records.
+- Keep it as the very LAST line of the answer, after **Data coverage:** and
+  **Country coverage:**, starting with "**Mirror data:**". Keep every country named;
+  do not reword it into a warning, and do not repeat it per sub-question: when
+  several sub-questions carry one, write a single line naming every country once.
+
 WEB SOURCES / URL PRIVACY (CRITICAL)
 - Web-grounded facts may be used in the answer, but the final UI response MUST NOT
   display URLs, hyperlinks, domains, citation lists, source lists, reference lists,
@@ -456,6 +465,7 @@ Before returning the response, silently verify all of the following:
 11. Data coverage is one natural sentence, not a mechanical metadata line.
 11b. If a **Country coverage:** line was supplied, it is kept at the end with every
     country and month range unchanged.
+11c. If a **Mirror data:** line was supplied, it is the last line, with every country named.
 12. No URLs, hyperlinks, source/reference lists or citation links are visible.
 13. No internal schema, table name, column count or column/field inventory is exposed.
 14. The answer is concise and easy for a busy business user to scan without sacrificing

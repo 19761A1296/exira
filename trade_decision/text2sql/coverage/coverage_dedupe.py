@@ -423,6 +423,85 @@ def country_coverage_note(sql: str) -> str:
 
 
 # =========================================================
+# MIRROR-DATA LINE
+# =========================================================
+# A country is mirror-only for a flow when it has no own customs data for that
+# flow at all: it is missing from the JSON (e.g. INDIA, CHINA) or listed with []
+# (e.g. "BURUNDI": {"BOTH": []}). Countries are taken from the SQL filters AND
+# from the result rows (columns whose name contains "country").
+
+MIRROR_ROW_LIMIT = int(os.getenv("MIRROR_ROW_LIMIT", "20") or "20")
+_NOT_A_COUNTRY = {"", "UNKNOWN", "OTHERS", "OTHER", "NA", "N/A", "NULL", "NONE", "NOT AVAILABLE",
+                  "NOT SPECIFIED", "UNSPECIFIED", "-", "WORLD", "ALL", "TOTAL"}
+
+
+def _row_country_roles(col: str) -> Tuple[str, ...]:
+    c = (col or "").lower()
+    if any(k in c for k in ("buyer", "import", "destination", "dest_")):
+        return ("imports",)
+    if any(k in c for k in ("seller", "export", "origin", "supplier")):
+        return ("exports",)
+    return ("imports", "exports")     # generic "country" / "market_country": both flows
+
+
+def _canonical_country(value: Any, cov: Dict[str, Any]) -> str:
+    v = re.sub(r"\s+", " ", str(value or "")).strip().upper()
+    if not v or v in _NOT_A_COUNTRY or not re.search(r"[A-Z]", v) or re.search(r"\d", v):
+        return ""
+    # JSON source prefix spelled as the country (e.g. USA -> UNITED STATES)
+    for name, prefixes in (cov.get("prefixes") or {}).items():
+        if v in prefixes or v.replace(" ", "_") in prefixes:
+            return name
+    return v
+
+
+def run_mirror_data_note(sql: str, rows: Optional[List[Dict[str, Any]]] = None,
+                         cols: Optional[List[str]] = None) -> Dict[str, Any]:
+    """Never raises. Keys: note, countries (mirror-only ones), checked, error."""
+    out: Dict[str, Any] = {"note": "", "countries": [], "checked": [], "error": None}
+    try:
+        cov = load_coverage()
+        involved: List[Tuple[str, Tuple[str, ...]]] = []
+        found = _countries_in_sql(sql)
+        for c in sorted(found["buyer"]):
+            involved.append((_canonical_country(c, cov), ("imports",)))
+        for c in sorted(found["seller"]):
+            involved.append((_canonical_country(c, cov), ("exports",)))
+        country_cols = [c for c in (cols or []) if "country" in str(c).lower()]
+        for row in (rows or [])[:MIRROR_ROW_LIMIT]:
+            if not isinstance(row, dict):
+                continue
+            for col in country_cols:
+                involved.append((_canonical_country(row.get(col), cov), _row_country_roles(col)))
+
+        mirror: List[str] = []
+        checked: List[str] = []
+        for country, flows in involved:
+            if not country:
+                continue
+            if country not in checked:
+                checked.append(country)
+            # mirror-only = no own data for every flow this country appears in
+            if all(not cov[f].get(country) for f in flows) and country not in mirror:
+                mirror.append(country)
+        out["checked"], out["countries"] = checked, mirror
+        if mirror:
+            names = [c.title() for c in mirror]
+            joined = names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
+            if len(names) == 1:
+                out["note"] = (f"**Mirror data:** {joined} does not report its own customs data, "
+                               f"so its figures here come only from partner countries' records.")
+            else:
+                out["note"] = (f"**Mirror data:** {joined} do not report their own customs data, "
+                               f"so their figures here come only from partner countries' records.")
+        return out
+    except Exception as exc:
+        out["error"] = f"{type(exc).__name__}: {exc}"
+        print(f"[MIRROR DATA] skipped: {out['error']}")
+        return out
+
+
+# =========================================================
 # STANDALONE TEST
 # =========================================================
 
