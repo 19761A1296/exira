@@ -21,6 +21,28 @@ import altair as alt
 import pandas as pd
 import streamlit as st
 
+
+# ---------- Password gate (active only when EXIRA_PASSWORD is set) ----------
+import os, hmac
+from dotenv import load_dotenv
+load_dotenv()
+
+def _check_password():
+    if st.session_state.get("auth_ok"):
+        return
+    st.title("Exira")
+    pwd = st.text_input("Password", type="password")
+    if pwd and hmac.compare_digest(pwd, os.getenv("EXIRA_PASSWORD", "")):
+        st.session_state["auth_ok"] = True
+        st.rerun()
+    elif pwd:
+        st.error("Wrong password")
+    st.stop()
+
+if os.getenv("EXIRA_PASSWORD"):
+    _check_password()
+# ---------------------------------------------------------------------------
+
 try:
     import plotly.express as px
     import plotly.graph_objects as go
