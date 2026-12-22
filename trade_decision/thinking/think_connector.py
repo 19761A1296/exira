@@ -27,7 +27,7 @@ from typing import Any, Dict, List
 
 from trade_decision.thinking.text2sql_thinking.text2sql_thinking_tool import call_gemini, dbg, extract_json_object
 
-CONNECTOR_MAX_TOKENS = int(os.getenv("THINK_CONNECTOR_MAX_TOKENS", "3000"))
+CONNECTOR_MAX_TOKENS = int(os.getenv("THINK_CONNECTOR_MAX_TOKENS", "9000"))
 CONNECTOR_ROWS_PER_STEP = int(os.getenv("THINK_CONNECTOR_ROWS_PER_STEP", "20"))
 MAX_CHARTS = 2
 CELL_CHARS = 200

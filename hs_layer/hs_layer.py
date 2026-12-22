@@ -46,7 +46,7 @@ from hs_layer import hs_resolver
 # CONFIG
 # =========================================================
 HS_EXTRACT_MODEL = (os.getenv("HS_EXTRACT_MODEL") or os.getenv("GEMINI_MODEL") or "google/gemini-2.5-flash").strip()
-HS_EXTRACT_MAX_TOKENS = int(os.getenv("HS_EXTRACT_MAX_TOKENS", "1500"))
+HS_EXTRACT_MAX_TOKENS = int(os.getenv("HS_EXTRACT_MAX_TOKENS", "4000"))
 COMTRADE_HS_MAX_DIGITS = 6
 
 SCOPE_HEADER = "SYSTEM_RESOLVED_PRODUCT_FILTER_CONTRACT"

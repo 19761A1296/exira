@@ -18,7 +18,7 @@ CURRENCY_SONAR_MODEL = os.getenv(
     "CURRENCY_SONAR_MODEL",
     "perplexity/sonar",
 )
-CURRENCY_RESOLVER_MAX_TOKENS = int(os.getenv("CURRENCY_RESOLVER_MAX_TOKENS", "1200"))
+CURRENCY_RESOLVER_MAX_TOKENS = int(os.getenv("CURRENCY_RESOLVER_MAX_TOKENS", "2500"))
 CURRENCY_RESOLVER_TIMEOUT = int(os.getenv("CURRENCY_RESOLVER_TIMEOUT", "45"))
 
 # Fast local gate: Sonar is called only when the user's request plausibly contains

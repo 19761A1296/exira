@@ -33,9 +33,9 @@ load_dotenv()
 
 URL = "https://openrouter.ai/api/v1/chat/completions"
 MODEL = os.getenv("OPENROUTER_MODEL_ANALYZER")
-MAX_TOKENS = int(os.getenv("ANALYZER_MAX_TOKENS", "3000"))
+MAX_TOKENS = int(os.getenv("ANALYZER_MAX_TOKENS", "7000"))
 HISTORY_TURNS = int(os.getenv("ANALYZER_HISTORY_TURNS", "8"))
-TURN_CHARS = int(os.getenv("ANALYZER_TURN_CHARS", "1200"))
+TURN_CHARS = int(os.getenv("ANALYZER_TURN_CHARS", "2000"))
 PRINT_ANALYZER = (os.getenv("PRINT_ANALYZER", "1") or "").strip() not in {"0", "false", "False", ""}
 
 RELATIONS = {"CONTINUATION", "REFINEMENT", "NEW_INTENT", "MIXED", "OFF_TOPIC",

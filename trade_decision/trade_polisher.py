@@ -61,7 +61,7 @@ TRADE_POLISHER_MODEL = (
     or os.getenv("GEMINI_MODEL")
     or "google/gemini-3.8-flash"
 )
-TRADE_POLISHER_MAX_TOKENS = int(os.getenv("TRADE_POLISHER_MAX_TOKENS", "3500"))
+TRADE_POLISHER_MAX_TOKENS = int(os.getenv("TRADE_POLISHER_MAX_TOKENS", "10000"))
 TRADE_POLISHER_TIMEOUT_SECONDS = int(os.getenv("TRADE_POLISHER_TIMEOUT_SECONDS", "90"))
 TRADE_POLISHER_ENABLED = (os.getenv("TRADE_POLISHER_ENABLED", "1") or "").strip().lower() not in {
     "0", "false", "off", "no", ""

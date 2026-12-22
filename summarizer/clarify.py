@@ -35,7 +35,7 @@ load_dotenv()
 
 URL = "https://openrouter.ai/api/v1/chat/completions"
 MODEL = os.getenv("OPENROUTER_MODEL_CLARIFY")
-MAX_TOKENS = int(os.getenv("CLARIFY_MAX_TOKENS", "1000"))
+MAX_TOKENS = int(os.getenv("CLARIFY_MAX_TOKENS", "2500"))
 MAX_OPTIONS = int(os.getenv("CLARIFY_MAX_OPTIONS", "3"))
 PRINT_CLARIFY = (os.getenv("PRINT_CLARIFY", "1") or "").strip() not in {"0", "false", "False", ""}
 

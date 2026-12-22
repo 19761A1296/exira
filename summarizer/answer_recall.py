@@ -32,7 +32,7 @@ load_dotenv()
 
 URL = "https://openrouter.ai/api/v1/chat/completions"
 MODEL = os.getenv("OPENROUTER_MODEL_RECALL", "google/gemini-3.5-flash-lite")
-MAX_TOKENS = int(os.getenv("RECALL_MAX_TOKENS", "5000"))
+MAX_TOKENS = int(os.getenv("RECALL_MAX_TOKENS", "8000"))
 RE_ANSWER_CHARS = int(os.getenv("RECALL_ANSWER_CHARS", "10000"))
 MAX_ANSWERS = int(os.getenv("RECALL_MAX_ANSWERS", "20"))
 PRINT_RECALL = (os.getenv("PRINT_RECALL", "1") or "").strip() not in {"0", "false", "False", ""}
