@@ -729,6 +729,8 @@ def tag_flow(flow: dict, memory: dict) -> dict:
 def _apply_routes(flow: dict, routes: dict) -> dict:
     for q in flow.get("questions", []):
         q["route"] = routes.get(q["id"], "TRADE")
+        if q.get("evidence_scope") in {"MARKET", "COMPANY_SHIPMENT", "COMPANY_FOOTPRINT", "NEW_MARKET_SYNTHESIS", "SYNTHESIS"}:
+            q["route"] = "TRADE"
         if q["route"] == "WEB" and _is_trade_concept_definition(q.get("text") or ""):
             q["route_reason"] = "TRADE_CONCEPT_DEFINITION"
         else:

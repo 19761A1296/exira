@@ -20,6 +20,7 @@ import datetime
 import copy
 from pathlib import Path
 from decimal import Decimal
+from trade_decision.evidence_quality import (correct_insufficient_history, verified_destination_footprint, selected_product, product_discovery, seasonality_status, verify_sql_hs)
 from typing import Any, Dict, List, Optional, Tuple
 
 
@@ -59,12 +60,12 @@ OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 DEBUG = (os.getenv("DEBUG_TRADE", "1") or "").strip() not in {"0", "false", "False", ""}
 
 
-NORMALIZE_MAX_TOKENS = int(os.getenv("NORMALIZE_MAX_TOKENS", "1000"))
-TRADE_AGENT_MAX_TOKENS = int(os.getenv("TRADE_AGENT_MAX_TOKENS", "5000"))
-FOLLOWUP_AGENT_MAX_TOKENS = int(os.getenv("FOLLOWUP_AGENT_MAX_TOKENS", "1200"))
-PROMPT_A_MAX_TOKENS = int(os.getenv("PROMPT_A_MAX_TOKENS", "22000"))
-PROMPT_B_MAX_TOKENS = int(os.getenv("PROMPT_B_MAX_TOKENS", "5000"))
-PROMPT_C_MAX_TOKENS = int(os.getenv("PROMPT_C_MAX_TOKENS", "3500"))
+NORMALIZE_MAX_TOKENS = int(os.getenv("NORMALIZE_MAX_TOKENS", "3000"))
+TRADE_AGENT_MAX_TOKENS = int(os.getenv("TRADE_AGENT_MAX_TOKENS", "8000"))
+FOLLOWUP_AGENT_MAX_TOKENS = int(os.getenv("FOLLOWUP_AGENT_MAX_TOKENS", "2500"))
+PROMPT_A_MAX_TOKENS = int(os.getenv("PROMPT_A_MAX_TOKENS", "30000"))
+PROMPT_B_MAX_TOKENS = int(os.getenv("PROMPT_B_MAX_TOKENS", "8000"))
+PROMPT_C_MAX_TOKENS = int(os.getenv("PROMPT_C_MAX_TOKENS", "8000"))
 
 MAX_SQL_FIX_ATTEMPTS = int(os.getenv("MAX_SQL_FIX_ATTEMPTS", "3"))
 VELODB_TRANSIENT_RETRY_DELAY_SECONDS = float(os.getenv("VELODB_TRANSIENT_RETRY_DELAY_SECONDS", "1.0"))
@@ -205,7 +206,7 @@ This runtime block is authoritative and MUST agree with Prompt A/B. Preserve bus
 - REGR_SLOPE / REGR_INTERCEPT are supported; REGR_R2 is not. Derive r2 with guarded CORR/VAR_POP when required.
 - COUNT_IF is unavailable; use SUM(CASE WHEN condition THEN 1 ELSE 0 END).
 - Use CONCAT(...) for concatenation and GROUP_CONCAT for string aggregation. Do not use || or LISTAGG.
-- HS_CODE is a clean digit-only VARCHAR in production. Preserve leading zeros and filter the physical hs_code directly; never wrap hs_code in REGEXP_REPLACE/REPLACE, SUBSTR, LEFT, or casts for filtering. Sanitize only user-provided HS text before SQL. Choose the operator by digit length: codes with 6 or more digits use exact equality with no LIKE and no % (hs_code = '<code>', or hs_code IN ('<code1>','<code2>') for several); 2-5 digit chapters/headings use a direct prefix hs_code LIKE '<code>%'. OR them together for a mixed list. A shorter code the current user explicitly calls exact HS also uses equality.
+- HS_CODE is a clean digit-only VARCHAR in production. Preserve leading zeros and filter the physical hs_code directly; never wrap hs_code in REGEXP_REPLACE/REPLACE, SUBSTR, LEFT, or casts for filtering. Sanitize only user-provided HS text before SQL. Treat every supplied HS digit string as a hierarchical prefix by default, regardless of length: use direct hs_code LIKE '<code>%' predicates and OR them for multiple codes. Use equality only when the current user wording explicitly says exact HS / exact HS code. Never infer exactness from digit length.
 - PRODUCT_DESCRIPTION_NORM is the ONLY product-description column allowed for Text2SQL. It is already uppercase, whitespace-clean, and special-character-normalized. Raw product_description may exist physically but MUST NOT be referenced by generated SQL.
 - Product matching uses exact substring plus a token-level NGRAM_SEARCH fallback for ASCII product tokens of length >= 4. The fuzzy branch MUST use tokens directly from SPLIT_BY_STRING(td.product_description_norm, ' '), never REGEXP_REPLACE/UPPER/TRIM around the stored column and never whole-description NGRAM_SEARCH. The canonical threshold is 0.80 with a token-length difference of at most 2 characters. REGEXP_EXTRACT_ALL must NOT be used as the ARRAY source on this production cluster.
 - ARRAY_COUNT, SPLIT_BY_STRING, CHAR_LENGTH, ABS, and NGRAM_SEARCH(text, pattern, 2) are permitted for that canonical product predicate.
@@ -234,7 +235,7 @@ from trade_decision.session_store import STORE as SESSION_STORE, SessionBusy
 from hs_layer import hs_resolver
 from trade_decision.text2sql.velodb_sql_optimizer import optimize_velodb_sql
 from trade_decision.text2sql.null_coverage import run_null_coverage
-from trade_decision.text2sql.coverage.coverage_dedupe import dedupe_sql, run_country_coverage, run_mirror_data_note
+from trade_decision.text2sql.coverage.coverage_dedupe import dedupe_sql, run_country_coverage
 
 # =========================================================
 # REQUEST MODELS
@@ -503,29 +504,6 @@ def build_canonical_product_match_sql(product_term: str, alias: str = "td") -> s
     # exact/fuzzy token match. This keeps required product words conjunctive.
     return f"({exact_phrase} OR ({' AND '.join(token_predicates)}))"
 
-# HS codes with this many digits or more are matched exactly (= / IN), never with LIKE.
-HS_EXACT_MIN_DIGITS = 6
-
-
-def _hs_is_exact(code: str, exact_set: Optional[set] = None) -> bool:
-    return len(code) >= HS_EXACT_MIN_DIGITS or code in (exact_set or set())
-
-
-def _hs_predicate(col: str, codes: List[str], exact_set: Optional[set] = None) -> str:
-    """One predicate for a list of clean HS codes: exact codes as = / IN, the rest as LIKE 'x%'."""
-    exact = [c for c in codes if _hs_is_exact(c, exact_set)]
-    prefix = [c for c in codes if c not in exact]
-    parts: List[str] = []
-    if len(exact) == 1:
-        parts.append(f"{col} = '{exact[0]}'")
-    elif exact:
-        parts.append(f"{col} IN (" + ", ".join(f"'{c}'" for c in exact) + ")")
-    parts.extend(f"{col} LIKE '{c}%'" for c in prefix)
-    if not parts:
-        return "1 = 1"
-    return parts[0] if len(parts) == 1 else "(" + " OR ".join(parts) + ")"
-
-
 def build_canonical_hs_scope_sql(
     hs_codes: List[str],
     alias: str = "td",
@@ -533,9 +511,9 @@ def build_canonical_hs_scope_sql(
 ) -> str:
     """Build the authoritative HS predicate for clean digit-only VARCHAR hs_code.
 
-    Operator by digit length: codes with HS_EXACT_MIN_DIGITS (6) or more digits use
-    exact equality (no LIKE, no %); shorter chapters/headings use a prefix LIKE.
-    A shorter code the CURRENT query explicitly calls "exact HS" also uses equality.
+    Default semantics are hierarchical prefix matching for every supplied HS digit string,
+    including 8/10/12+ digit national extensions. Equality is used only when the CURRENT
+    query explicitly says "exact HS" / "exact HS code" for that code.
     """
     codes = [c for c in [normalize_hs_token(x) for x in (hs_codes or [])] if c]
     codes = sorted(set(codes))
@@ -544,7 +522,13 @@ def build_canonical_hs_scope_sql(
     exact_set = {
         c for c in [normalize_hs_token(x) for x in (exact_hs_codes or [])] if c
     }
-    return _hs_predicate(f"{alias}.hs_code", codes, exact_set)
+    parts = []
+    for code in codes:
+        if code in exact_set:
+            parts.append(f"{alias}.hs_code = {_sql_string_literal(code)}")
+        else:
+            parts.append(f"{alias}.hs_code LIKE {_sql_like_prefix(code)}")
+    return parts[0] if len(parts) == 1 else "(" + " OR ".join(parts) + ")"
 
 def trim_json_for_memory(value: Any, max_list_items: int = RESULT_ROWS_MEMORY_LIMIT, max_str_len: int = 5000) -> Any:
     if isinstance(value, str):
@@ -637,13 +621,13 @@ def safe_fallback_followups(session: Dict[str, Any], exclude_questions: Optional
     if session["active_focus"].get("hs_code") and not str(p).lower().startswith("hs"):
         p = f"HS {p}"
     candidates = [
-        f"Who are the top buyers of {p} in the last 12 months?",
-        f"Which countries are showing increasing demand for {p} in the last 12 months?",
+        f"Who are the top buyers of {p} in the last 24 months?",
+        f"Which countries are showing increasing demand for {p} in the last 24 months?",
         f"Which markets have low competition for {p} in the last 12 months?",
-        f"Which buyers pay premium prices for {p} in the last 12 months?",
+        f"Which buyers pay premium prices for {p} in the last 24 months?",
         f"Which month does demand for {p} usually peak over the last 36 months?",
-        f"What is the average price of {p} in the last 12 months?",
-        f"Which ports are most active for {p} in the last 12 months?",
+        f"What is the average price of {p} in the last 24 months?",
+        f"Which ports are most active for {p} in the last 24 months?",
         f"Who are the new buyers of {p} in the last 12 months?",
     ]
     banned = {normalize_question_key(q) for q in get_last_6_followups_shown(session)}
@@ -1823,34 +1807,17 @@ def _rewrite_hs_prefix_in_to_like(match: re.Match) -> str:
 
 
 def _rewrite_literal_hs_exactness(sql: str, exact_codes: Optional[List[str]] = None) -> str:
-    """Enforce the HS operator by digit length on literal hs_code filters.
-
-    6+ digit codes -> hs_code = '<code>' (LIKE '<code>%' / '%<code>%' become equality);
-    shorter codes  -> hs_code LIKE '<code>%' (unless the user asked for exact HS).
-    """
+    """Enforce prefix-by-default semantics for literal hs_code equality/IN filters."""
     exact_set = {c for c in [normalize_hs_token(x) for x in (exact_codes or [])] if c}
     s = sql or ""
 
     eq_re = re.compile(r"(?i)(?P<col>(?:[A-Za-z_][A-Za-z0-9_]*\.)?hs_code)\s*=\s*'(?P<code>\d{1,18})'")
     def repl_eq(m: re.Match) -> str:
         code = normalize_hs_token(m.group("code"))
-        if not code or _hs_is_exact(code, exact_set):
+        if not code or code in exact_set:
             return m.group(0)
         return f"{m.group('col')} LIKE '{code}%'"
     s = eq_re.sub(repl_eq, s)
-
-    # hs_code LIKE '100610%' / LIKE '%100610%' / LIKE '%1006%'
-    like_re = re.compile(
-        r"(?i)(?P<col>(?:[A-Za-z_][A-Za-z0-9_]*\.)?hs_code)\s+LIKE\s+'(?P<lead>%?)(?P<code>\d{1,18})(?P<trail>%?)'"
-    )
-    def repl_like(m: re.Match) -> str:
-        code = normalize_hs_token(m.group("code"))
-        if not code:
-            return m.group(0)
-        if _hs_is_exact(code, exact_set):
-            return f"{m.group('col')} = '{code}'"
-        return f"{m.group('col')} LIKE '{code}%'"
-    s = like_re.sub(repl_like, s)
 
     in_re = re.compile(r"(?is)(?P<col>(?:[A-Za-z_][A-Za-z0-9_]*\.)?hs_code)\s+IN\s*\((?P<items>[^)]*)\)")
     def repl_in(m: re.Match) -> str:
@@ -1859,14 +1826,16 @@ def _rewrite_literal_hs_exactness(sql: str, exact_codes: Optional[List[str]] = N
         residue = re.sub(r"'([0-9]{1,18})'", "", m.group("items"))
         if not quoted or re.sub(r"[\s,]", "", residue):
             return m.group(0)
-        codes = []
+        parts = []
         for raw in quoted:
             code = normalize_hs_token(raw)
             if not code:
                 return m.group(0)
-            if code not in codes:
-                codes.append(code)
-        return _hs_predicate(m.group("col"), codes, exact_set)
+            if code in exact_set:
+                parts.append(f"{m.group('col')} = '{code}'")
+            else:
+                parts.append(f"{m.group('col')} LIKE '{code}%'")
+        return parts[0] if len(parts) == 1 else "(" + " OR ".join(parts) + ")"
     return in_re.sub(repl_in, s)
 
 _LIKE_CONCAT_LITERALS_RE = re.compile(
@@ -1930,7 +1899,8 @@ def enforce_static_velodb_sql_contract(sql: str, user_query: str = "") -> str:
     )
     s = hs_prefix_in_re.sub(_rewrite_hs_prefix_in_to_like, s)
 
-    # HS operator by digit length: 6+ digits -> = / IN, shorter -> LIKE '<code>%'.
+    # Prefix is the default even for long national tariff codes; equality survives only
+    # when the CURRENT user explicitly requested exact HS semantics.
     s = _rewrite_literal_hs_exactness(s, extract_exact_hs_codes(user_query))
 
     # Collapse LIKE CONCAT('%', 'X', '%') / CONCAT('X', '%') / CONCAT('%', 'X') into a plain
@@ -2066,6 +2036,30 @@ def dbg(label: str, value: Any):
     else:
         print(str(value)[:4000])
 
+def build_seasonality_probe(original_sql: str) -> str:
+    """Count the exact simple physical shipment scope before HAVING filters.
+    Skip complex/multiple reads rather than broadening or inventing evidence."""
+    from trade_decision.text2sql.null_coverage import tokenize, find_trade_scopes, _join
+    tokens = tokenize(original_sql)
+    scopes = find_trade_scopes(tokens)
+    if len(scopes) != 1 or not scopes[0].where:
+        return ""
+    if any(t.up in {"JOIN", "UNION", "INTERSECT", "EXCEPT"} for t in tokens):
+        return ""
+    sc = scopes[0]
+    if any(t.up in {"SELECT", "EXISTS"} for t in sc.where):
+        return ""
+    alias = sc.alias or sc.table_text
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", alias):
+        return ""
+    where = _join([t.text for t in sc.where])
+    source = sc.table_text + (" " + alias if sc.alias else "")
+    return (f"SELECT COUNT(*) AS scope_record_count, "
+            f"COUNT(DISTINCT DATE_TRUNC({alias}.shipping_date, 'month')) AS observed_month_count, "
+            f"COUNT(DISTINCT YEAR({alias}.shipping_date)) AS observed_year_count "
+            f"FROM {source} WHERE {where}")
+
+
 def execute_prompt_pipeline(final_query_text: str) -> Dict[str, Any]:
     a_raw = ""
     a_parts = {"interpretation_summary": "", "sql_plan": "", "sql": "", "raw": ""}
@@ -2091,7 +2085,11 @@ def execute_prompt_pipeline(final_query_text: str) -> Dict[str, Any]:
             }
 
         attempts = []
+        bound_match = re.search(r"Use only HS code (\d{2,16}) for the product being analyzed", final_query_text, re.I)
         for attempt_idx in range(1, MAX_SQL_FIX_ATTEMPTS + 1):
+            if bound_match and not verify_sql_hs(sql_to_run, [bound_match.group(1)], comtrade=False):
+                return {"stage":"scope_unresolved", "narrative":"The product-specific shipment scope could not be verified.",
+                        "sql":sql_to_run, "rows":[], "cols":[], "error":"PRODUCT_SCOPE_INVALID"}
             # Only the DB receives the optimized SQL. sql_to_run stays the original
             # for the UI, Prompt B repairs and Prompt C narration.
             # It also gets the coverage dedupe: one copy per shipment, importer first
@@ -2101,7 +2099,23 @@ def execute_prompt_pipeline(final_query_text: str) -> Dict[str, Any]:
                 dbg("VELODB OPTIMIZED + DEDUPED SQL (EXECUTED)", executed_sql)
             ok, rows, cols, err = run_sql(executed_sql)
             if ok:
-                rows = convert_decimals(rows)
+                rows = correct_insufficient_history(convert_decimals(rows))
+                status = None
+                seasonality_evidence = {}
+                seasonal = bool(re.search(r"\b(?:seasonal|seasonality|peak month|trough month)\b", final_query_text, re.I))
+                if seasonal:
+                    status = seasonality_status(rows)
+                    if not rows or status in {"UNKNOWN", "INSUFFICIENT_HISTORY", "NO_DATA"}:
+                        if rows and status != "UNKNOWN":
+                            seasonality_evidence = {k:v for k,v in rows[0].items() if k.lower() in {"scope_record_count", "observed_month_count", "observed_year_count", "eligible_month_count"}}
+                        elif not rows:
+                            probe = build_seasonality_probe(sql_to_run)
+                            if probe:
+                                probe_ok, probe_rows, _, _ = run_sql(dedupe_sql(optimize_velodb_sql(probe)))
+                                if probe_ok and probe_rows:
+                                    seasonality_evidence = convert_decimals(probe_rows[0])
+                                    count = seasonality_evidence.get("scope_record_count")
+                                    status = "NO_DATA" if count == 0 else ("INSUFFICIENT_HISTORY" if count and count > 0 else "UNKNOWN")
                 c_prompt = build_prompt_c(
                     user_query=final_query_text,
                     interpretation=a_parts.get("interpretation_summary", ""),
@@ -2128,6 +2142,30 @@ def execute_prompt_pipeline(final_query_text: str) -> Dict[str, Any]:
                         narrative = "There are no recorded shipments matching those criteria in the selected period, so the requested metric cannot be computed."
                     else:
                         narrative = f"The query returned {len(rows)} row{'s' if len(rows) != 1 else ''}."
+                if seasonal and status in {"NO_DATA", "UNKNOWN", "INSUFFICIENT_HISTORY"}:
+                    if status == "NO_DATA":
+                        narrative = "No matching shipments were found in the seasonality analysis period."
+                    elif status == "INSUFFICIENT_HISTORY":
+                        narrative = "The shipment records do not provide enough recurring monthly observations to establish a reliable seasonal pattern."
+                        count = seasonality_evidence.get("scope_record_count")
+                        months = seasonality_evidence.get("observed_month_count")
+                        if count is not None:
+                            narrative += f" There are {int(count):,} matching shipment records" + (f" across {int(months)} observed months." if months is not None else ".")
+                    else:
+                        narrative = "The seasonality calculation did not establish sufficient recurring observations. I could not verify a reliable seasonal pattern."
+                    if status != "HAS_DATA":
+                        visualization = default_visualization([], [], "No verified seasonal pattern.")
+                product = selected_product(rows) if product_discovery(final_query_text) else None
+                if product:
+                    hs = product["shipment_hs_code"]
+                    desc = product["representative_description"]
+                    direction = "export" if re.search(r"\bexport", final_query_text, re.I) else "import" if re.search(r"\bimport", final_query_text, re.I) else "trade"
+                    dates = sorted(set(re.findall(r"'(\d{4}-\d{2}-\d{2})'", sql_to_run)))
+                    period = f" from {dates[0]} to {dates[1]}" if len(dates)==2 else " in the selected period"
+                    narrative = (f"Your highest-value recorded {direction} product category{period} is HS {hs}, "
+                                 f"with USD {product['total_value_usd']:,.2f} across {product['shipment_count']:,} shipments.")
+                    if desc:
+                        narrative += f" A recorded product description is {desc}. The totals cover the entire HS category, not necessarily that individual description."
                 # Null coverage (text2sql only; the thinking layer has its own pipeline).
                 # Runs on the original SQL; skipped silently on no filters / error / timeout.
                 # The note is NOT added to the narrative / Prompt C / history; it is
@@ -2140,21 +2178,18 @@ def execute_prompt_pipeline(final_query_text: str) -> Dict[str, Any]:
                 country_cov = run_country_coverage(sql_to_run)
                 dbg("COUNTRY COVERAGE", {k: v for k, v in country_cov.items() if k != "note"})
                 dbg("COUNTRY COVERAGE NOTE", country_cov.get("note") or "-")
-                # Mirror-data line: any country in the SQL or the result rows that has
-                # no own customs data (missing from the coverage JSON, or []).
-                mirror_cov = run_mirror_data_note(sql_to_run, rows, cols)
-                dbg("MIRROR DATA NOTE", mirror_cov.get("note") or "-")
                 dbg("FINAL JSON", {"narrative": narrative, "visualization": visualization})
                 dbg("ANSWER", narrative)
                 return {
                     "stage": "success",
+                    "data_status": status if seasonal else None,
+                    "seasonality_evidence": seasonality_evidence,
+                    "selected_product": product,
                     "narrative": narrative,
                     "null_coverage": {k: v for k, v in null_cov.items() if k != "note"},
                     "null_coverage_note": null_cov.get("note") or "",
                     "country_coverage": {k: v for k, v in country_cov.items() if k != "note"},
                     "country_coverage_note": country_cov.get("note") or "",
-                    "mirror_data": {k: v for k, v in mirror_cov.items() if k != "note"},
-                    "mirror_data_note": mirror_cov.get("note") or "",
                     "visualization": visualization,
                     "sql": sql_to_run,
                     # What VeloDB actually ran: optimizer + coverage dedupe applied.
@@ -2298,8 +2333,8 @@ def handle_pending_domain_selection(req: ChatRequest, session: Dict[str, Any], p
         if pending_domain.get("setup_only") or not original_query or normalize_product_key(original_query) == normalize_product_key(product_term):
             session["state"] = STATE_IDLE
             followups = [
-                f"Who are the top buyers of {product_term} in the last 12 months?",
-                f"Which countries are showing increasing demand for {product_term} in the last 12 months?",
+                f"Who are the top buyers of {product_term} in the last 24 months?",
+                f"Which countries are showing increasing demand for {product_term} in the last 24 months?",
                 f"Which month does demand for {product_term} usually peak over the last 36 months?",
             ]
             store_followups(session, followups)
@@ -2428,6 +2463,36 @@ def _chat_impl(req: ChatRequest, session: Dict[str, Any]):
         if response is not None:
             return response
 
+    if req.source in {"split_task", "resolved_dependency", "resolved_discovery"}:
+        for key in list(focus):
+            if key.startswith("pending_"):
+                focus[key] = [] if isinstance(focus[key], list) else {} if isinstance(focus[key], dict) else None
+        session["state"] = STATE_READY
+    if req.source == "resolved_discovery":
+        q = raw_message.strip()
+        if (external_scope or {}).get("hs_only") or (external_scope or {}).get("products"):
+            q = build_product_scopes_context(q, session,
+                [(p.get("term") or "") for p in (external_scope or {}).get("products") or []],
+                explicit_hs_overrides={normalize_product_key(p["term"]):p["codes"] for p in (external_scope or {}).get("products") or []},
+                hs_only_codes=(external_scope or {}).get("hs_only") or [])
+        focus["pending_query_text"] = q
+        session["state"] = STATE_AWAITING_CONFIRMATION
+        append_turn(session, "user", raw_message)
+        return {"session_id": req.session_id, "state": session["state"], "messages": [msg_confirm(raw_message)]}
+    if req.source == "resolved_dependency":
+        # No previous active product or product memory may modify this scope.
+        codes = list((external_scope or {}).get("hs_only") or [])
+        if len(codes) != 1:
+            return _error("Authoritative product dependency is missing its HS code")
+        q = raw_message.strip()
+        focus["pending_query_text"] = q
+        focus["pending_hs_only_codes"] = codes
+        focus["pending_hs_code"] = codes[0]
+        focus["pending_explicit_hs_codes"] = codes
+        session["state"] = STATE_AWAITING_CONFIRMATION
+        append_turn(session, "user", q)
+        return {"session_id": req.session_id, "state": session["state"], "messages": [msg_confirm(q)]}
+
     if req.source == "followup":
         if is_stale_domain_button(raw_message):
             assistant_text = "That HS/domain selection is no longer active. Please ask a trade question, or type a new product name to choose a different HS scope."
@@ -2487,8 +2552,8 @@ def _chat_impl(req: ChatRequest, session: Dict[str, Any]):
             assistant_text = f"Got it. I’ll focus on HS: {label}"
             append_turn(session, "assistant", assistant_text)
             followups = [
-                f"Who are the top buyers of HS {label} in the last 12 months?",
-                f"Which countries are showing increasing demand for HS {label} in the last 12 months?",
+                f"Who are the top buyers of HS {label} in the last 24 months?",
+                f"Which countries are showing increasing demand for HS {label} in the last 24 months?",
                 f"Which month does demand for HS {label} usually peak over the last 36 months?",
             ]
             store_followups(session, followups)
@@ -2506,8 +2571,8 @@ def _chat_impl(req: ChatRequest, session: Dict[str, Any]):
             assistant_text = f"Got it. I’ll focus on: {product_term}"
             append_turn(session, "assistant", assistant_text)
             followups = [
-                f"Who are the top buyers of {product_term} in the last 12 months?",
-                f"Which countries are showing increasing demand for {product_term} in the last 12 months?",
+                f"Who are the top buyers of {product_term} in the last 24 months?",
+                f"Which countries are showing increasing demand for {product_term} in the last 24 months?",
                 f"Which month does demand for {product_term} usually peak over the last 36 months?",
             ]
             store_followups(session, followups)
@@ -2855,6 +2920,10 @@ def _confirm_impl(session_id: str, session: Dict[str, Any], decision: str):
         "prompt_c_raw": result.get("prompt_c_raw", "") or "",
         "sql": result.get("sql", "") or "",
         "executed_sql": result.get("executed_sql", "") or "",
+        "company_destination_footprint": verified_destination_footprint(result.get("rows") or []),
+        "selected_product": result.get("selected_product"),
+        "seasonality_evidence": result.get("seasonality_evidence"),
+        "verified_market_rows": (result.get("rows") or [])[:RESULT_ROWS_TRACE_LIMIT],
         "rows_preview": (result.get("rows") or [])[:RESULT_ROWS_TRACE_LIMIT],
         "rows": (result.get("rows") or [])[:RESULT_ROWS_TRACE_LIMIT],
         "visualization": result.get("visualization") or default_visualization(result.get("rows") or [], result.get("cols") or []),
@@ -2862,6 +2931,7 @@ def _confirm_impl(session_id: str, session: Dict[str, Any], decision: str):
         "country_coverage": result.get("country_coverage") or {},
         "meta": {
             "stage": result.get("stage"),
+            "data_status": result.get("data_status"),
             "product_scope_resolver": pending_scope_resolver_trace,
         },
     }
@@ -2900,8 +2970,14 @@ def _confirm_impl(session_id: str, session: Dict[str, Any], decision: str):
     # (not to history / Prompt C), null coverage first, then country coverage.
     null_note = (result.get("null_coverage_note") or "").strip()
     country_note = (result.get("country_coverage_note") or "").strip()
-    mirror_note = (result.get("mirror_data_note") or "").strip()      # always last
-    shown = "\n\n".join(part for part in (narrative, null_note, country_note, mirror_note) if part)
+    extra_note = ""
+    if not null_note and result.get("selected_product"):
+        n = result["selected_product"]["shipment_count"]
+        extra_note = f"**Data coverage:** The selected HS category contains {n:,} matching shipment records in the analyzed period; missing buyer/seller-name percentages were not computed for this result."
+    elif not null_note and (result.get("seasonality_evidence") or {}).get("scope_record_count") is not None:
+        n = int(result["seasonality_evidence"]["scope_record_count"])
+        extra_note = f"**Data coverage:** {n:,} matching shipment records in the seasonality window; missing-name percentages were not computed for this result."
+    shown = "\n\n".join(part for part in (narrative, null_note, country_note, extra_note) if part)
     messages = [msg_answer(shown, data=trace)]
     if followups:
         messages.append(msg_followup(followups, title="Follow-up questions:"))

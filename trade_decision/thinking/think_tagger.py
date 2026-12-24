@@ -27,7 +27,7 @@ TOOL_WEB = "web"
 VALID_TOOLS = {TOOL_TEXT2SQL, TOOL_COMTRADE, TOOL_WEB}
 DEFAULT_TOOL = TOOL_TEXT2SQL
 
-TAGGER_MAX_TOKENS = int(os.getenv("THINK_TAGGER_MAX_TOKENS", "400"))
+TAGGER_MAX_TOKENS = int(os.getenv("THINK_TAGGER_MAX_TOKENS", "1500"))
 
 
 THINK_TAGGER_PROMPT = """You route one sub-question of a trade analysis to exactly one tool.
@@ -47,7 +47,7 @@ SKELETON>>>
 
 comtrade
 Answers from UN Comtrade official country-level goods trade statistics (HS 2/4/6 digits,
-yearly up to 2025 and monthly). Use it for figures about COUNTRIES only: a country's total
+yearly and monthly; availability is determined by querying the database). Use it for figures about COUNTRIES only: a country's total
 imports or exports of an HS code, trade between two countries, top importing / exporting
 countries, a country's export markets or supplier countries, world trade totals and
 shares, country-level unit values, trend, demand, seasonality, concentration on few
@@ -67,8 +67,11 @@ company does, ownership, size), news and events, HS classification help.
 RULES
 - If the sub-question asks for numbers about shipments, buyers, suppliers as firms, ports or
   observed shipment values/prices, choose text2sql, even if it mentions a country by name.
-- If it asks for official country totals, country rankings, world trade, a country's share
-  of world trade or country-to-country flows (no companies), choose comtrade.
+- For country/market totals, rankings, global import demand, aggregate origin-country
+  export destinations, product market seasonality or national flows, choose comtrade
+  FIRST irrespective of the period. "My product" or a company named only to identify
+  the product does not imply a company filter. Actual company destinations are text2sql.
+  Do not substitute the firm’s exports for market demand.
 - If it needs information that neither database can contain, choose web.
 - If it needs both, choose the tool for the main thing being asked.
 - Choose exactly one tool.

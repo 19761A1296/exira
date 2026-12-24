@@ -27,7 +27,7 @@ from typing import Any, Dict, List
 
 from trade_decision.thinking.text2sql_thinking.text2sql_thinking_tool import call_gemini, dbg, extract_json_object
 
-CONNECTOR_MAX_TOKENS = int(os.getenv("THINK_CONNECTOR_MAX_TOKENS", "9000"))
+CONNECTOR_MAX_TOKENS = int(os.getenv("THINK_CONNECTOR_MAX_TOKENS", "8000"))
 CONNECTOR_ROWS_PER_STEP = int(os.getenv("THINK_CONNECTOR_ROWS_PER_STEP", "20"))
 MAX_CHARTS = 2
 CELL_CHARS = 200
@@ -108,8 +108,10 @@ def format_dependencies(dependency_answers: Dict[str, Any]) -> str:
             ok = value.get("ok")
         else:
             text, ok = str(value or "").strip(), None
-        if len(text) > DEPENDENCY_TEXT_CHARS:
-            text = text[:DEPENDENCY_TEXT_CHARS] + "..."
+        if len(text) > 50000:
+            # An incomplete footprint may not be used as proof of novelty.
+            text = "(Evidence exceeds safe context; incomplete, do not infer missing entities.)"
+            ok = False
         status = "" if ok is None else (" (ok)" if ok else " (failed or incomplete)")
         blocks.append(f"[{key}]{status}\n{text or '(no text)'}")
     return "\n\n".join(blocks)
@@ -148,6 +150,7 @@ HOW TO WRITE THE ANSWER
   answers the question (for example share, comparison, concentration).
 - If something needed could not be found (a step failed, returned no data, or was out of
   scope), say briefly what could not be determined. Do not hide gaps.
+- Never recommend a market as definitely new unless the supplied verified company footprint covers the requested product and period. A known-market list from profile is not proof of completeness. If evidence is unavailable, report candidates as unverified.
 - Use the context only to make the answer relevant (product, HS code, user's business);
   do not treat it as data.
 - Do not mention steps, sub-questions, tools, SQL, agents or how the analysis was done.

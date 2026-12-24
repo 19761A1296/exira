@@ -63,9 +63,10 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 BASE_DIR = Path(__file__).resolve().parent
 CACHE_PATH = Path(os.getenv("COMTRADE_REF_CACHE_PATH") or (BASE_DIR / "comtrade_ref_cache.json"))
 REFRESH_DAYS = float(os.getenv("COMTRADE_REF_REFRESH_DAYS", "30"))
-ENTITY_MAX_TOKENS = int(os.getenv("COMTRADE_ENTITY_MAX_TOKENS", "1200"))
+ENTITY_MAX_TOKENS = int(os.getenv("COMTRADE_ENTITY_MAX_TOKENS", "2500"))
 UNIT_CHECK_MAX_UNITS = 5
-BASE_YEAR = 2025
+BASE_YEAR = datetime.date.today().year
+from trade_decision.evidence_quality import contract_hs_codes
 
 ENTITY_CONTRACT_HEADER = "SYSTEM_RESOLVED_ENTITY_CONTRACT"
 
@@ -223,8 +224,9 @@ Plain trade value (USD) or growth/ranking by value -> false.
 unit_asked = the unit wording the user wrote ("tonnes", "litres"), else null.
 
 3) YEARS
-Every calendar year the question names. "last N years" -> the N years ending 2025.
-No timeframe, "last year", "last 12 months", "recent" -> [2025].
+Return only explicit calendar years in the question. Leave years empty for relative/latest periods; the SQL engine resolves them from runtime availability.
+4) PRODUCT SCOPE
+product_scope_type = SPECIFIC if the question refers to a named product, HS code, a previously discovered product, or the user's product. ALL_PRODUCTS only for explicit all merchandise or an unqualified country/flow total. DISCOVERY for rankings across product categories. Never call a named product ALL_PRODUCTS.
 
 COUNTRY NAMES (exact table names):
 {names}
@@ -235,7 +237,7 @@ QUESTION:
 Return ONLY this JSON:
 {{"countries": [{{"as_written": "...", "table_name": "...", "role": "reporter|partner|both"}}],
   "not_found": [{{"as_written": "...", "role": "reporter|partner|both"}}], "world": false, "quantity_question": false, "unit_asked": null,
-  "years": [2025]}}
+  "years": [], "product_scope_type": "SPECIFIC|ALL_PRODUCTS|DISCOVERY"}}
 """
 
 
@@ -280,7 +282,8 @@ def extract_entities(question: str, names: List[str], call_llm: Callable) -> Dic
         "world": bool(data.get("world")),
         "quantity_question": bool(data.get("quantity_question")),
         "unit_asked": (str(data.get("unit_asked")).strip() or None) if data.get("unit_asked") else None,
-        "years": sorted(set(years)) or [BASE_YEAR],
+        "years": sorted(set(years)),
+        "product_scope_type": str(data.get("product_scope_type") or "").upper(),
     }
 
 
@@ -413,10 +416,7 @@ _HS_IN_TEXT = re.compile(r"(?i)\bHS\s*(?:codes?)?\s*[:#]?\s*((?:\d{2,6})(?:\s*(?
 
 
 def hs_codes_in(text: str) -> List[str]:
-    codes: List[str] = []
-    for m in _HS_IN_TEXT.finditer(text or ""):
-        codes.extend(re.findall(r"\d{2,6}", m.group(1)))
-    return [c for c in dict.fromkeys(codes) if len(c) in (2, 4, 6)]
+    return contract_hs_codes(text)
 
 
 def build_unit_sql(reporter_codes: List[int], hs_codes: List[str], years: List[int]) -> str:
@@ -672,13 +672,13 @@ def precheck(query: str, run_sql: Callable, call_llm: Callable,
 
         units = None
         hs_codes = hs_codes_in(query)
-        if ext["quantity_question"] and hs_codes:
+        if ext["quantity_question"] and hs_codes and ext["years"]:
             reporter_codes = sorted({code for c in countries if c["role"] in ("reporter", "both")
                                      for code in c["reporter_codes"]})
             units = unit_check(run_sql, data, reporter_codes, hs_codes, ext["years"], ext["unit_asked"])
             trace["unit_check"] = {k: units.get(k) for k in ("ok", "error", "units", "sql")}
         elif ext["quantity_question"]:
-            trace["unit_check"] = {"skipped": "no HS code in the query"}
+            trace["unit_check"] = {"skipped": "unit scope requires resolved HS and explicit year; resolve exact period and unit in SQL"}
 
         contract = build_contract(countries, ext["world"], units, ext["unit_asked"], hs_codes, ext["years"],
                                   unresolved, group_codes(data))

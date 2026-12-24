@@ -21,7 +21,6 @@ import altair as alt
 import pandas as pd
 import streamlit as st
 
-
 # ---------- Password gate (active only when EXIRA_PASSWORD is set) ----------
 import os, hmac
 from dotenv import load_dotenv
@@ -42,6 +41,7 @@ def _check_password():
 if os.getenv("EXIRA_PASSWORD"):
     _check_password()
 # ---------------------------------------------------------------------------
+
 
 try:
     import plotly.express as px
@@ -79,9 +79,10 @@ from summarizer.user_summary import build_user_summary
 from summarizer.user_summary_aggregate import aggregate
 from summarizer.clarify import options_from, answers_question, rejection_message
 from summarizer.answer_recall import summarise_answers, capture, preview
+from summarizer.hs_scope_recall import answer_hs_scope_recall
 from summarizer.captured_response_memory import compact_captured_responses, stamp_execution_context
 from trade_decision.trade_decision_orchestrator import attach_trade_decisions
-from trade_decision.trade_mini_connector import execute_trade_parent
+from trade_decision.trade_mini_connector import execute_trade_parent, _comtrade_result_is_no_data
 from trade_decision.thinking.thinking_master import run as thinking_run
 from trade_decision import comtrade as COMTRADE
 import hs_layer as HS
@@ -2587,6 +2588,10 @@ def trace_ok(trace: dict) -> bool:
         return False
     if trace.get("error"):
         return False
+    if (trace.get("meta") or {}).get("data_status") in {"NO_DATA", "UNKNOWN"}:
+        return False
+    if (trace.get("meta") or {}).get("data_status") == "INSUFFICIENT_HISTORY":
+        return True
     if "rows" in trace:
         return bool(trace.get("rows"))
     return True
@@ -2655,7 +2660,7 @@ def _text2sql_task_handler(task: dict) -> dict:
             "error": "TEXT2SQL task has an empty query.",
         }
 
-    raw_resp = ENGINE.send(S.sid, execution_question, hs_scope=_task_hs_scope(task, "TEXT2SQL"))
+    raw_resp = ENGINE.send(S.sid, execution_question, source="resolved_dependency" if task.get("bound_product") else ("resolved_discovery" if task.get("discover_product") else ("split_task" if task.get("subquery_id") else None)), hs_scope=_task_hs_scope(task, "TEXT2SQL"))
 
     print(
         "RAW TEXT2SQL ENGINE RESP:",
@@ -2684,13 +2689,8 @@ def _text2sql_task_handler(task: dict) -> dict:
         }
     
     if task.get("subquery_id") and ENGINE.clarification_pending(S.sid):
-        asked = "\n".join(t for t in parsed["texts"] if t).strip()
-        opts = options_from(asked) or (parsed["options"] or [])[:3]
-        pick = opts[0] if opts else question
-        print(f"[TEXT2SQL] {task.get('task_id')} clarification auto-answered: {pick}")
-        raw_resp = ENGINE.send(S.sid, currency_execution_text(pick))
-        parsed = consume(currency_display_response(raw_resp))
-        sync_scope()
+        return {"status": "FINAL", "text": "This part requires additional clarification before the trade scope can be verified.",
+                "ok": False, "pending": False, "needs_answer": False, "error": "UNRESOLVED_SPLIT_CLARIFICATION"}
 
     if ENGINE.clarification_pending(S.sid):
         asked = "\n".join(
@@ -2805,7 +2805,7 @@ def _comtrade_task_handler(task: dict) -> dict:
             "error": "COMTRADE task has an empty query.",
         }
 
-    resp = COMTRADE.send(S.sid, question, hs_contract=HS.comtrade_contract(task.get("hs_scope")))
+    resp = COMTRADE.send(S.sid, question, source="resolved_dependency" if task.get("bound_product") else ("split_task" if task.get("subquery_id") else None), hs_contract=HS.comtrade_contract(task.get("hs_scope")))
 
     print(
         "RAW COMTRADE RESP:",
@@ -2827,11 +2827,8 @@ def _comtrade_task_handler(task: dict) -> dict:
         S.options = parsed["options"]
 
     if task.get("subquery_id") and COMTRADE.clarification_pending(S.sid):
-        asked = "\n".join(t for t in parsed["texts"] if t).strip()
-        opts = options_from(asked) or (parsed["options"] or [])[:3]
-        pick = opts[0] if opts else question
-        print(f"[COMTRADE] {task.get('task_id')} clarification auto-answered: {pick}")
-        parsed = consume(COMTRADE.send(S.sid, pick))
+        return {"status": "FINAL", "text": "This part requires additional clarification before the trade scope can be verified.",
+                "ok": False, "pending": False, "needs_answer": False, "error": "UNRESOLVED_SPLIT_CLARIFICATION"}
 
     if COMTRADE.clarification_pending(S.sid):
         asked = "\n".join(t for t in parsed["texts"] if t).strip()
@@ -2889,7 +2886,8 @@ def _comtrade_task_handler(task: dict) -> dict:
     return {
         "status": "FINAL",
         "text": answer_text,
-        "ok": trace_ok(trace),
+        "ok": bool(trace) and (trace.get("meta") or {}).get("stage") == "success"
+              and trace_ok(trace),
         "pending": False,
         "needs_answer": False,
         "data": trace,
@@ -3258,7 +3256,7 @@ def resume_clarification(reply: str):
             for t in parsed["texts"]:
                 push_turn("assistant", t)
             if S.flow_run:
-                finish_flow(S.flow_run.supply_answer(asked_again))
+                finish_flow(S.flow_run.supply_answer(asked_again, ok=False))
             return
 
         if parsed["confirm"]:
@@ -3274,7 +3272,7 @@ def resume_clarification(reply: str):
 
         text = "\n".join(t for t in parsed["texts"] if t).strip()
         if S.flow_run:
-            finish_flow(S.flow_run.supply_answer(text))
+            finish_flow(S.flow_run.supply_answer(text, ok=bool(parsed.get("trace")) and trace_ok(parsed["trace"]), trace=parsed.get("trace")))
     except Exception as exc:
         S.flow_run = None
         push_turn("assistant", f"Error: {exc}")
@@ -3292,7 +3290,7 @@ def _resume_comtrade_clarification(chosen: str):
             for t in parsed["texts"]:
                 push_turn("assistant", t)
             if S.flow_run:
-                finish_flow(S.flow_run.supply_answer(asked_again))
+                finish_flow(S.flow_run.supply_answer(asked_again, ok=False))
             return
 
         if parsed["confirm"]:
@@ -3306,7 +3304,27 @@ def _resume_comtrade_clarification(chosen: str):
 
         text = "\n".join(t for t in parsed["texts"] if t).strip()
         if S.flow_run:
-            finish_flow(S.flow_run.supply_answer(text))
+            run = S.flow_run
+            trace = parsed.get("trace") or {}
+            node = run.questions[run.queue[run.position]]
+            if _comtrade_result_is_no_data({"executor": "COMTRADE", "data": trace}):
+                # The engine-confirmed question includes the clarification; preserve
+                # the original HS contract and use the exact clarified scope.
+                query = trace.get("executed_question") or run.asked.get(node["id"], node["text"])
+                result = _text2sql_task_handler({
+                    **node, "query": query, "text": query, "resolved_query": query,
+                    "trade_executor": "TEXT2SQL", "fallback_from": "COMTRADE",
+                    "fallback_reason": "NO_DATA",
+                })
+                if result.get("needs_answer") or result.get("pending"):
+                    # Preserve the clarification/picker rather than guessing.
+                    return
+                text = ("No matching country-level statistics were available. "
+                        "The following uses available shipment records instead.\n\n"
+                        + (result.get("text") or ""))
+                finish_flow(run.supply_answer(text, ok=bool(result.get("ok")), trace=result.get("data")))
+            else:
+                finish_flow(run.supply_answer(text, ok=bool(trace) and trace_ok(trace), trace=trace))
     except Exception as exc:
         S.flow_run = None
         push_turn("assistant", f"Error: {exc}")
@@ -3511,9 +3529,25 @@ def handle_message(text: str, from_list: bool = False):
     qr.step("understand")
     memory = build_memory()
 
-    # Every typed question goes to the Analyzer. "Which HS code did you use for
-    # that analysis?" is handled there as ANSWER_RECALL (summarizer/answer_recall.py
-    # reads the HS scope stored in each captured answer's trace).
+    # ---- deterministic HS-scope recall ----
+    # "Which HS code did you use for that analysis?" is not a new trade query.
+    # Answer from the exact active scope/cache before Analyzer -> Flow Builder.
+    hs_recall = answer_hs_scope_recall(
+        text,
+        current_scope=(ENGINE.current_scope(S.sid) if S.sid else {}),
+        hs_cache=memory.get("hs_cache") or {},
+        recent_questions=S.append_queries,
+        captured_responses=S.answers,
+    )
+    if hs_recall is not None:
+        S.last_route = "HS_SCOPE_RECALL"
+        S.last_flow = None
+        push_turn(
+            "assistant",
+            hs_recall,
+            {"route": "HS_SCOPE_RECALL", "scope": ENGINE.current_scope(S.sid) if S.sid else {}},
+        )
+        return
 
     # ---- suggested question is already standalone ----
     #
@@ -5058,7 +5092,7 @@ def render_trace(trace: dict):
         with tabs[1]:
             if trace.get("sql"):
                 st.markdown('<div class="exira-debug-heading">SQL from Prompt A</div>', unsafe_allow_html=True)
-                st.code(trace["sql"], language="sql", wrap_lines=True)   # built-in copy button
+                _debug_html(trace["sql"])
             else:
                 st.caption("No SQL attached to this response.")
 
@@ -5066,7 +5100,7 @@ def render_trace(trace: dict):
             executed = trace.get("executed_sql") or ""
             if executed and executed.strip() != (trace.get("sql") or "").strip():
                 st.markdown('<div class="exira-debug-heading">VeloDB optimized + deduped SQL (executed)</div>', unsafe_allow_html=True)
-                st.code(executed, language="sql", wrap_lines=True)       # built-in copy button
+                _debug_html(executed)
 
         with tabs[2]:
             if rows:

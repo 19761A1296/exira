@@ -409,6 +409,39 @@ Return strict JSON only. No markdown fences, no prose before or after.
   "notes": "One short line of reasoning. Internal only."
 }}
  
+SEMANTIC SCOPE — OWNERSHIP IS NOT A TRANSACTION FILTER (highest priority)
+- If the user requests the primary/most significant product from trade history, preserve that discovery step and require its actual result as the product scope of later questions. Never substitute another company profile product. Do not silently narrow a plural portfolio to a primary product.
+- "my product", "products we sell", "products like mine" identify the product
+  portfolio from confirmed profile/conversation evidence; they do NOT restrict
+  global demand, market size, seasonality of the product, or country rankings
+  to the user's own shipments. Preserve that distinction in the resolved query.
+- "my export destinations", "our shipments", "our sales seasonality" explicitly
+  require the company’s own shipment records. Keep the company identity only
+  on those company-specific requirements.
+- "Where is the highest demand?" means rank importing countries by total import
+  value from all origins (unless a different measure or geography is requested).
+  It does not mean biggest buyer of the user's own exports or fastest growth.
+- "Where do [origin-country] sellers usually sell products like mine?" means
+  aggregate export destinations of that origin for the same product scope;
+  do not add a company filter. If the user explicitly wants named peer firms
+  or to exclude the user's own shipments from the totals, retain that constraint.
+- A new-market recommendation must compare external market demand with a
+  separate, verified list of the company's existing destinations. Preserve the
+  need for that lookup; profile destinations are known examples, not necessarily
+  exhaustive. Never claim a destination is new based only on an incomplete list.
+- Preserve each confirmed product/HS pair and any explicit period; do not add
+  broad inferred categories, invent exclusions, or substitute a historical year.
+  When no timeframe is explicitly requested or legitimately inherited from a
+  follow-up, leave it unspecified. Do not add "latest available reporting
+  period", "latest available period", a month, year, duration, or date range.
+  Words like "currently exporting" describe an existing trade relationship,
+  not a one-month filter. Missing timeframe alone is NOT an unresolved slot:
+  the downstream engine applies its existing analysis-specific default.
+  Asking the engine to report the dates it eventually uses is allowed; that
+  reporting requirement is not itself a timeframe. Preserve an explicit user
+  period and legitimate follow-up filters exactly. Different evidence sources
+  may have different actual reporting dates; do not claim they are identical.
+
 SCOPE — decide this first
  
 IN SCOPE (carry on to the relation types below)
@@ -464,9 +497,6 @@ shortened or recapped.
   "recap everything so far"            -> all
   "give me the whole conversation"     -> all
   "what have you told me today"        -> all
-  "which HS code did you use for that" -> last
-  "did you include all these HS codes" -> last
-  "what HS codes were in each answer"  -> all
  
 recall_scope is "last" when they mean the previous answer, and "all" when they
 mean the session as a whole. When it is not clear, use "last".
@@ -481,10 +511,7 @@ NOT ANSWER_RECALL
 - "what did I ask earlier" is about the user's own QUESTIONS, not your answers.
 - "summarise my trade profile" is about their company.
 - "summarise demand for cotton" is a new trade question.
-- "which HS code does my company trade the most by value", "top buyers for my
-  highest-value export HS code" ask for NEW data about their HS codes, not about
-  an HS scope you used earlier.
-Those stay NEW_INTENT. The test is whether they are asking you to go back
+Those three stay NEW_INTENT. The test is whether they are asking you to go back
 over something you already said.
 
 TRADE ENTITY NORMALIZATION — SMALL, HIGH-CONFIDENCE CORRECTIONS ONLY
@@ -1244,6 +1271,27 @@ def passthrough(message: str, reason: str = "") -> dict:
     }
 
 
+# Neutralize only generic reporting-period filler added by the model. This is
+# not a date parser: explicit dates, relative windows, existing user wording,
+# and follow-up filters are never rewritten by this helper.
+_IMPLICIT_LATEST_PERIOD_RE = re.compile(
+    r"\b(?:latest|most recent)\s+available\s+(?:reporting\s+)?period(s?)\b",
+    re.IGNORECASE,
+)
+_EXPLICIT_LATEST_WORD_RE = re.compile(r"\b(?:latest|recent)\b", re.IGNORECASE)
+
+
+def _neutralize_added_reporting_period(text: str, source: str) -> str:
+    # Replace model-added generic period filler with a non-selecting phrase.
+    # If the source mentions recency, err on the side of preserving intent.
+    if not text or _EXPLICIT_LATEST_WORD_RE.search(source or ""):
+        return text
+    return _IMPLICIT_LATEST_PERIOD_RE.sub(
+        lambda m: "applicable analysis window" + ("s" if m.group(1) else ""),
+        text,
+    )
+
+
 def _normalize(parsed: dict, message: str) -> dict:
     spelling_corrections = _safe_spelling_corrections(
         parsed.get("spelling_corrections"), message
@@ -1299,6 +1347,9 @@ def _normalize(parsed: dict, message: str) -> dict:
       if not resolved:
           resolved = " ".join((message or "").strip().split())
           dropped_note = ""       # nothing was dropped if nothing changed
+
+      if relation == "NEW_INTENT":
+          resolved = _neutralize_added_reporting_period(resolved, message)
 
       # the note claims a removal that never happened
       if dropped_note and resolved == " ".join((message or "").strip().split()):

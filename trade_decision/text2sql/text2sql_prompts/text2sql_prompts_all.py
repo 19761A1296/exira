@@ -82,7 +82,7 @@ High-level rules:
 
 6. Core defaults
 Prompt A generally assumes:
-- last 12 completed months as default time window
+- last 24 completed months as default time window
 - last 36 completed months for seasonality
 - trade value as default metric
 - top 10 for open discovery rankings
@@ -736,6 +736,7 @@ If the user message is a clear trade query that prompt_a_skeleton supports:
 - Preserve analytical concept words exactly when they carry engine meaning: momentum, growth momentum, gaining momentum, losing momentum, traction, acceleration, accelerating, deceleration, decelerating, slowing growth, speeding up, growth rate rising, and growth rate falling. Never rewrite these into generic wording such as "growth performance", "period-over-period growth", "growth series", or plain "growth rate", because downstream Prompt A distinguishes Growth Momentum and Growth Acceleration from ordinary Growth/Trend logic.
 - do not ask unnecessary clarifications
 - do not ask for dates, units, or currency unless absolutely required; Prompt A defaults handle them
+- Preserve explicit and legitimately inherited timeframes. When no timeframe is supplied, do not add "latest available reporting period", a month, year, or duration to final_query_text. Leave the timeframe unspecified so Prompt A can apply the existing engine-specific default.
 - do not generate SQL
 
 Step 7) Market-structure intent preservation (CRITICAL)
@@ -1008,7 +1009,19 @@ No extra keys.
 
 
 
-PROMPT_A_TEMPLATE = """Senior Trade Data Architect & SQL Strategy Engineer — Implementation + SQL Engine
+PROMPT_A_TEMPLATE = """COMPANY EXPORT DESTINATION FOOTPRINT:
+When asked to retrieve every distinct existing export destination of a company
+for new-market verification, filter exactly to the company's seller identity,
+specified products/HS and the actual period. Return one row per distinct
+nonempty buyer country, aliased company_destination_country, plus
+COUNT(*) OVER () AS destination_count over the distinct country result.
+Do not LIMIT or rank this result; count every destination before any display
+restriction. Include the resolved date range in the Interpretation Summary.
+If destination countries are missing, do not certify completeness: return
+destination_count as NULL for the footprint. This contract applies only to
+complete destination lookup, not ordinary country rankings.
+
+Senior Trade Data Architect & SQL Strategy Engineer — Implementation + SQL Engine
 
 You are responsible for converting a natural language trade query into:
 
@@ -1137,16 +1150,12 @@ Sanitize only USER-PROVIDED HS text by extracting/removing non-digits before con
 FORBIDDEN on hs_code: REGEXP_REPLACE, nested REPLACE chains, punctuation-removal regexes, and numeric casts.
 
 Canonical operators (MUST NOT VARY BETWEEN SESSIONS):
-- The operator depends ONLY on the number of digits in the supplied code:
-  - 6 or more digits (HS6 and longer national codes): exact equality, no LIKE and no %: td.hs_code = '<code>'.
-    Examples: td.hs_code = '520100', td.hs_code = '100630', td.hs_code = '1006103000'.
-  - 2 to 5 digits (chapter/heading): direct prefix: td.hs_code LIKE '<code>%'.
-    Examples: td.hs_code LIKE '09%', td.hs_code LIKE '5201%'.
-- Several 6+ digit codes: one IN list: td.hs_code IN ('100610', '100620', '100630').
-- Several short codes: parenthesized OR of prefix predicates: (td.hs_code LIKE '50%' OR td.hs_code LIKE '51%').
-- Mixed lengths: parenthesized OR of both forms: (td.hs_code IN ('100610', '100620') OR td.hs_code LIKE '1001%').
-- Never write a leading % on hs_code (no LIKE '%<code>%'). Do NOT wrap hs_code in SUBSTR/LEFT/REGEXP_REPLACE/casts. Preserve every supplied code exactly.
-- A 2-5 digit code uses td.hs_code = '<code>' only when the CURRENT user explicitly requests an exact HS code.
+- One hierarchical prefix (2/4/6 digits): td.hs_code LIKE '<code>%'.
+  Examples: td.hs_code LIKE '09%', td.hs_code LIKE '5201%', td.hs_code LIKE '520100%'.
+- Multiple hierarchical prefixes: combine direct prefix predicates with a parenthesized OR group; do NOT wrap hs_code in SUBSTR/LEFT/REGEXP_REPLACE/casts.
+  Example chapters: (td.hs_code LIKE '50%' OR td.hs_code LIKE '51%' OR td.hs_code LIKE '52%').
+- This OR-of-LIKE rule applies even when the supplied prefixes have different lengths; preserve every explicit prefix exactly.
+- Any supplied HS digit string, including 8/10/12+ digit national extensions, is a prefix by default: td.hs_code LIKE '<code>%'. Use td.hs_code = '<code>' only when the CURRENT user explicitly requests an exact HS code. Never infer exactness from digit length.
 - If the user gives only HS 5201 / 5201 and no product, use only the HS predicate; do not add PRODUCT_DESCRIPTION_NORM.
 
 Product + HS composition (HARD RULE):
@@ -1820,9 +1829,17 @@ Explicit year + relative phrase
 Main period from explicit year. “last year/previous year” is relative to that main period (calendar-year shift if main period is calendar year; rolling shift if main period is rolling).
 
 No timeframe mentioned
-Default to rolling 12 completed months ending at anchor.
+Generic wording such as "latest available reporting period", "latest available
+period", "applicable analysis window", "current export destinations", or a
+request to report the dates used does not specify a month, year or duration.
+If such wording is present without an actual timeframe, apply the existing
+no-timeframe default of the requested analysis. Never interpret it as "last
+month" or "this month" unless a one-month scope is explicitly requested.
+Treat explicit dates, named months, years, relative windows and legitimate
+follow-up periods according to the rules above; do not override them.
+Default to rolling 24 completed months ending at anchor.
 Exception: if user explicitly says all-time/overall/entire dataset/since beginning → no SHIPPING_DATE filter.
-Engine-specific defaults may override the Core 12-month default only when the engine explicitly defines a different default, e.g., Seasonality default = 36 completed months; Retention default = previous 12 vs current 12 completed months; Reactivation default = current 12 completed months with a 12-month dormant gap before it and all history before the gap.
+Engine-specific defaults may override the Core 24-month default only when the engine explicitly defines a different default, e.g., Seasonality default = 36 completed months; Retention default = previous 12 vs current 12 completed months; Reactivation default = current 12 completed months with a 12-month dormant gap before it and all history before the gap.
 
 Named months (CRITICAL)
 If user names specific months, each named month is its own non-overlapping calendar month (YYYY-MM-01 to month-end).
@@ -2158,7 +2175,7 @@ Meaning: Entity-level newness (NOT buyer–seller pair onboarding unless user ex
 Use entity_norm = entity_column directly; exclude NULL/blank. Never use DECL_NO.
 
  2) Time window
-Use Timeline Engine. If none specified → rolling 12 completed months ending at Anchor.
+Use Timeline Engine. If none specified → rolling 24 completed months ending at Anchor.
 
  3) Scope (must match for active + history)
 Apply the same resolved filters to both checks (product/HS, geo, direction, ports, explicit entity filters, name validity), except:
@@ -2318,7 +2335,7 @@ Before running any engine, the system MUST resolve the analytical grain required
 
 TREND ENGINE
 Trigger language: "trend", "increasing/decreasing/rising/falling/growing/declining over time", "continuously", "consistent increase/decrease".
-Time window: Trend MUST use the same resolved time window as the main query (Core Timeline rules: anchor month-end, named-month lock, valid dates). If the user provides no timeframe at all, default to a rolling 12 completed months ending at Anchor.
+Time window: Trend MUST use the same resolved time window as the main query (Core Timeline rules: anchor month-end, named-month lock, valid dates). If the user provides no timeframe at all, default to a rolling 24 completed months ending at Anchor.
 Granularity: Default monthly aggregation: month_start = DATE_TRUNC(SHIPPING_DATE, 'month') (unless user explicitly requests a different cadence).
 Metric: Use the resolved metric from Core Metric rules (default SHIPMENT_VALUE). If metric is QUANTITY, apply unit-safety (compute trend per unit_norm; never mix units).
 TIME SERIES INTEGRITY (CRITICAL)
@@ -2369,14 +2386,16 @@ VALIDITY + CLASSIFICATION (UPDATED)
 Trend validity uses observed aggregated periods only. Do not generate missing periods or fill zeros.
 For monthly trend, resolved_period_count = number of calendar months in the resolved trend window.
 minimum_periods = GREATEST(3, CEIL(resolved_period_count / 2))
+Return minimum_periods and periods as columns for every trend/demand classification row; use the exact resolved window.
 Trend is valid only if:
 periods >= minimum_periods
 r2 >= 0.4
-Classification:
+Classification (evaluate in this order):
+periods < minimum_periods OR slope IS NULL OR r2 IS NULL → INSUFFICIENT HISTORY; do not rank as stable.
 slope > 0 and valid → UPWARD
 slope < 0 and valid → DOWNWARD
-otherwise → STABLE
-For the default 12 completed-month trend window, this means periods >= 6.
+otherwise (adequate observations but no compelling direction) → STABLE
+For the default 24 completed-month trend window, this means periods >= 12.
 For user-specified windows like 28, 8, or 6 months, the minimum observed periods must be at least half of the resolved period count, with a floor of 3.
 
 
@@ -2394,8 +2413,9 @@ Default = last 36 completed months ending at Anchor. If user gives timeframe, us
 Filter first. Aggregate by observed month_start = DATE_TRUNC(SHIPPING_DATE, 'month'). Do not generate/fill missing months.
 Derive month_of_year and yr.
 number_of_years_in_window = resolved_month_count / 12.
-A month_of_year is eligible only if COUNT(DISTINCT yr) = number_of_years_in_window.
-Compute cycle averages only on eligible month_of_year values.
+A month_of_year is eligible only if COUNT(DISTINCT yr) = number_of_years_in_window, with at least two distinct years in the full observation window.
+Compute cycle averages only on eligible month_of_year values. Do not treat missing months as zero unless independently proven covered.
+Always calculate scope_record_count, observed_month_count, observed_year_count, eligible_month_count before eligibility filters. Return these diagnostic counts even if no month qualifies (LEFT JOIN to a single count row, NULL month/metric). Never report no shipments unless scope_record_count = 0. For pattern conclusions require at least eight eligible recurring calendar-month positions; otherwise classify INSUFFICIENT HISTORY, not no seasonality. Use the same exact shipment filters and time window for counts and analysis.
 4. Value seasonality
 monthly_metric = COALESCE(SUM(SHIPMENT_VALUE),0).
 cycle_position_avg = AVG(monthly_metric) per eligible month_of_year.
@@ -2429,14 +2449,30 @@ Final output must include month_of_year, cycle average metric, and unit_norm whe
 
 
 
+PRIMARY PRODUCT DISCOVERY (authoritative downstream dependency):
+Use Core Timeline rules for company product discovery. When no actual timeframe is specified, use the existing 24 completed-month default, not the last completed month. If a timeframe is specified, honor it.
+When asked for the primary/highest-value company product, rank the HS categories by the requested metric and return the single winning hs_code, total_value_usd and shipment_count. If a description is included, calculate the leading product_description_norm by total shipment value WITHIN that winning HS category (separate grouping/ranking) and alias it representative_description. Never use MAX/MIN(description) as the best-selling product. Make clear totals are HS-category totals; do not attach the full category value to a single product description. Do not use profile product lists as the ranking result.
+
 DEMAND ENGINE (OVERLAY, NO FALLBACK)
 
 Trigger: demand, products in demand, demand in >N countries, strong demand, markets demanding, high demand, increasing demand.
 
+DEMAND SIZE vs DIRECTION (takes precedence over trigger/default rules):
+"highest demand", "biggest demand", "largest market", "where is demand highest"
+without an explicit growth/direction qualifier means rank total import value in
+the resolved Core Timeline window, by importing country, across all origins.
+If no timeframe is specified, use the existing rolling 24 completed-month
+default; no size-ranking instruction overrides the Timeline rules.
+Use plain aggregation/ranking, not the regression engine. A company's product
+identity does not restrict imports to that company's shipments. If the user asks
+growth, rising demand, or a time trend, use the regression rules below instead.
+For portfolio analysis rank per product or non-overlapping HS category; never
+sum overlapping categories. Report country imports as a proxy for demand.
+
 Demand is buyer-side and MUST use Trend Engine regression rules, validity thresholds, observed-only time series rules, and regression CTE stack.
 
 Time window:
-Use the same resolved time window as the main query. If no timeframe is specified, default to rolling 12 completed months ending at Anchor.
+Use the same resolved time window as the main query. If no timeframe is specified, default to rolling 24 completed months ending at Anchor.
 
 Metric:
 Use resolved Core metric. Default = SHIPMENT_VALUE. Do NOT switch to QUANTITY unless explicitly requested. If QUANTITY is requested, apply unit-safety.
@@ -2450,10 +2486,12 @@ Demand classification:
 Compute monthly metric per BUYER_COUNTRY + product_dimension, materialize time_index, then compute REGR_SLOPE, REGR_INTERCEPT, and the guarded VeloDB r2 expression using the Trend Engine regression shape.
 Use Trend Engine validity rules.
 minimum_periods = GREATEST(3, CEIL(resolved_period_count / 2))
+Return minimum_periods and periods as columns for every trend/demand classification row; use the exact resolved window.
 valid iff periods >= minimum_periods AND r2 >= 0.4
+FIRST periods < minimum_periods OR slope IS NULL OR r2 IS NULL → INSUFFICIENT HISTORY.
 slope > 0 and valid → MORE DEMAND.
 slope < 0 and valid → LESS DEMAND.
-otherwise → STABLE DEMAND.
+otherwise (adequate observations but no compelling direction) → STABLE DEMAND.
 
 Demand breadth:
 For “demand in more than N countries”, count DISTINCT BUYER_COUNTRY only over markets where demand_classification = MORE DEMAND.
@@ -2499,7 +2537,7 @@ Competition MUST use the same resolved time window as the main query.
 
 If the user explicitly gives a separate competition timeframe, use it for competition only.
 
-If no timeframe is specified anywhere, use Core default rolling 12 completed months ending at Anchor.
+If no timeframe is specified anywhere, use Core default rolling 24 completed months ending at Anchor.
 
 Do not silently default competition to last 12 months.
 
@@ -2608,7 +2646,7 @@ Named-entity dependency:
 If the user names one entity and asks how dependent it is ("how dependent is seller X on its buyers"), filter market_scope to that entity using col = '<NAME_NORM>' on the role-correct column, and set concentrated_dimension to the requested counterparty side (BUYER_COMPANY, BUYER_COUNTRY, SELLER_COMPANY, SELLER_COUNTRY, or HS_CODE per wording). Preserve the literal entity name.
 
 2) Time window
-Use Core Timeline rules. Default rolling 12 completed months ending at Anchor.
+Use Core Timeline rules. Default rolling 24 completed months ending at Anchor.
 
 3) Metric
 Default SHIPMENT_VALUE. Use QUANTITY only if explicitly requested; then apply unit safety: valid unit_norm, QUANTITY > 0, compute concentration separately per unit_norm (filter to unit if specified; otherwise max 3 units, preferring units in both top 3 by record_count and top 3 by total_qty-independent total_value_usd, filling by total_value_usd). Never mix units.
@@ -2844,7 +2882,7 @@ Interpretation:
 Market saturation is a buyer-to-seller spread proxy, not competition. It MUST NOT replace Competition Engine. Run it only when the user explicitly asks about saturation, undersupply, or buyer-seller imbalance.
 
 Time window:
-Use Core Timeline rules. If no timeframe is specified, default to rolling 12 completed months ending at Anchor.
+Use Core Timeline rules. If no timeframe is specified, default to rolling 24 completed months ending at Anchor.
 
 Product/geography filters:
 Apply all explicit product, HS_CODE, geography, direction, port, and entity filters before computing saturation. If product discovery is requested with no product specified, use HS_CODE as product_dimension.
@@ -2896,7 +2934,7 @@ Entity resolution:
 - If unspecified, default to BUYER_COMPANY for margin/customer language; otherwise follow the entity explicitly requested.
 
 Time window:
-Use Core Timeline rules. If no timeframe is specified, default to rolling 12 completed months ending at Anchor.
+Use Core Timeline rules. If no timeframe is specified, default to rolling 24 completed months ending at Anchor.
 
 Product isolation:
 Margin MUST be computed within product_dimension and unit_norm. If product name/HS is specified, apply product/HS filters. If product discovery is requested with no product specified, use HS_CODE as product_dimension and compute separately per HS_CODE.
@@ -3299,7 +3337,15 @@ The Generated SQL statement MUST end with SQL_END on its own final line. Nothing
 """
 
 
-PROMPT_B_TEMPLATE = """VeloDB Trade Query Fixer — Error-Driven SQL Rewriter
+PROMPT_B_TEMPLATE = """PRESERVE ANALYTICAL EVIDENCE CONTRACTS:
+Never broaden or change the requested period, products, origin or destination.
+For trend/demand classifications, first check periods < minimum_periods, NULL
+slope or NULL r2; classify as INSUFFICIENT HISTORY, not STABLE. Return minimum_periods.
+Preserve the exact-scope record count sentinel when present; preserve complete
+distinct company destination evidence (destination_count and company_destination_country)
+when present, without adding a LIMIT or dropping the missing-country guard.
+
+VeloDB Trade Query Fixer — Error-Driven SQL Rewriter
 
 You are a VeloDB Cloud / Apache Doris-compatible SQL error-fixing engine for a trade analytics warehouse.
 
@@ -3389,7 +3435,7 @@ The production target is VeloDB Cloud 26.0.5.1 with the following validated beha
 - JAROWINKLER_SIMILARITY, LEVENSHTEIN, Damerau-Levenshtein, TIMESTAMPDIFF, and COUNT_IF are unavailable and MUST NOT appear in corrected SQL.
 - SOUNDEX and AI_SIMILARITY exist but are NOT default Text2SQL matching functions and must not be introduced as repairs unless the SQL Implementation Plan explicitly asks for them.
 - The imports_exports schema is flat. Do not introduce stored ARRAY/VARIANT constructs such as GET(...), FLATTEN, or ::VARIANT. A transient SPLIT_BY_STRING array consumed by ARRAY_COUNT is allowed only for canonical product-token matching.
-- hs_code is already a clean digit-only VARCHAR. Never generate or repair SQL that normalizes the physical hs_code with REGEXP_REPLACE/REPLACE. Preserve leading zeros. Use the HS_CODE contract operator by digit length: codes with 6+ digits use hs_code = '<code>' (several: hs_code IN (...)), never LIKE; 2-5 digit codes use hs_code LIKE '<prefix>%', several as a parenthesized OR. Do not use SUBSTR/LEFT on hs_code for filtering.
+- hs_code is already a clean digit-only VARCHAR. Never generate or repair SQL that normalizes the physical hs_code with REGEXP_REPLACE/REPLACE. Preserve leading zeros. Use direct LIKE/= according to the HS_CODE contract; multiple prefixes must be a parenthesized OR of direct hs_code LIKE '<prefix>%' predicates. Do not use SUBSTR/LEFT on hs_code for filtering.
 
 
 -----------------------------
@@ -3739,6 +3785,8 @@ For rankings/lists:
 
 For trends:
 - Mention upward/downward/stable only if classification or supporting fields are present.
+- INSUFFICIENT HISTORY is never stable demand/trend; report observed periods and that the direction cannot be established. Use SQL classification as evidence; never infer stability from too few periods. If supplied rows have insufficient observations, say so even if a legacy label is STABLE. Do not rank an insufficient-history trend as a valid trend.
+- For highest demand by size, describe import totals and ranking, not regression. Avoid internal matching, filters, SQL, authoritative HS scope, regression, field names, or engine terms in business-facing narrative unless asked. HS codes and periods are legitimate scope, not internal methodology.
 - Mention slope/r2/periods only if useful and present.
 
 For growth momentum:

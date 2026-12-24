@@ -82,12 +82,14 @@ Return strict JSON only. No markdown fences and no prose outside the JSON.
     {{
       "id": "q1",
       "text": "a self-contained executable question",
-      "depends_on": []
+      "depends_on": [],
+      "evidence_scope": "MARKET | COMPANY_SHIPMENT | COMPANY_FOOTPRINT | NEW_MARKET_SYNTHESIS | SYNTHESIS | UNSPECIFIED"
     }},
     {{
       "id": "q2",
       "text": "another self-contained executable question",
-      "depends_on": ["q1"]
+      "depends_on": ["q1"],
+      "evidence_scope": "MARKET | COMPANY_SHIPMENT | COMPANY_FOOTPRINT | NEW_MARKET_SYNTHESIS | SYNTHESIS | UNSPECIFIED"
     }}
   ],
   "notes": "one short line explaining the decomposition"
@@ -116,6 +118,58 @@ A grammatically long sentence may still be one node if it is one executable
 operation.
 
 ======================================================================
+SEMANTIC EVIDENCE GRAIN (mandatory for every node)
+Set evidence_scope to exactly one of:
+- MARKET: aggregate country/market goods trade (imports, exports, country
+  rankings, country trade trends, product market seasonality, country peer
+  exporters in aggregate). A company mentioned only to identify a product
+  is NOT a company filter. Use country-level HS categories where appropriate.
+- COMPANY_SHIPMENT: user's own trade, named firms, individual counterparties,
+  ports, shipment-level analysis, explicit exact product-description-only or
+  finer-than-HS6 constraint, or exclusion of a particular firm's transactions.
+- COMPANY_FOOTPRINT: complete distinct actual export destinations for verifying a new market; a subset of COMPANY_SHIPMENT.
+- NEW_MARKET_SYNTHESIS: new export market decision, MUST depend on MARKET and COMPANY_FOOTPRINT.
+- SYNTHESIS: recommendation or interpretation of earlier results; do not label
+  a factual database query SYNTHESIS just because it has the word recommend.
+- UNSPECIFIED: other work (web, profile-only, definitions, mixed or uncertain).
+
+For product market questions use explicit import totals from all origins.
+For highest demand by size request total import value by country, descending,
+across all origins; not a regression or the company's exports. Carry an
+explicitly requested/inherited timeframe only; otherwise leave the window
+unspecified so the actual executor can apply its existing default.
+For growing demand ask trend/growth separately. For product seasonality ask
+monthly market import patterns across sufficient years, not one firm's sales.
+For destinations of sellers from an origin country ask the origin's aggregate
+exports by destination unless the question requires individual firms.
+
+NEW-MARKET WORKFLOW (when a user asks for a market not currently served):
+1. MARKET: rank external import markets by import value for the same product
+   scope, including enough candidates beyond existing markets; no company filter.
+2. COMPANY_FOOTPRINT: retrieve the complete distinct destination set of the
+   user's actual exports of those products. Apply a timeframe only if present
+   in the resolved request; otherwise leave it unspecified. Include every
+   destination (no top-N) and report the executed window; profile is only context.
+3. MARKET: origin-country export destinations if also requested.
+4. NEW_MARKET_SYNTHESIS: compare results and recommend only markets absent from the verified
+   footprint. Depend on both the external market evidence and company footprint
+   and any requested peer evidence. If footprint is unavailable or incomplete,
+   state that novelty cannot be verified; never present a market as definitely new.
+Use separate atomic evidence nodes even if one sentence contains all asks.
+If selecting a primary/most significant company product requires a trade-record lookup, create an initial COMPANY_SHIPMENT node to identify that HS category. Every subsequent product-specific node must depend on the discovery node, explicitly referencing "product identified in qN"; never pick a different product from memory. Do not infer that one product represents the user's entire portfolio unless the user requests that scope or a single primary product is explicitly selected and disclosed.
+Explicitly distinguish per-product evidence; do not sum overlapping HS categories.
+An explicit or legitimately inherited time period must be carried into all
+relevant evidence nodes. If none exists, leave the timeframe unspecified.
+Never add "latest available reporting period", "latest available period",
+a month, year, date range, or rolling duration merely to make a node complete.
+"Currently exporting" identifies existing destinations, not a one-month
+filter. Let each executor use its existing timeline and analysis defaults.
+Requesting that results report the executed period is not a date constraint.
+A product discovery dependency carries product identity, not a newly invented
+time filter; each dependent analysis uses its own applicable window unless
+the user specified a common period.
+Only COMPANY_SHIPMENT or COMPANY_FOOTPRINT evidence nodes should include company identity as a filter.
+
 THREE KINDS OF EVIDENCE EXIST DOWNSTREAM
 ======================================================================
 
@@ -655,13 +709,20 @@ def _normalize(parsed: dict, query: str) -> dict:
         if not isinstance(item, dict):
             continue
         text = str(item.get("text") or "").strip()
+        # Protect the executor's default if the planner nevertheless adds
+        # generic reporting-period filler absent from its source question.
+        from summarizer.analyzer import _neutralize_added_reporting_period
+        text = _neutralize_added_reporting_period(text, query)
         if not text:
             continue
         old_id = str(item.get("id") or "").strip()
         new_id = f"q{len(clean) + 1}"
         if old_id:
             id_map[old_id] = new_id
-        clean.append({"id": new_id, "_deps": item.get("depends_on"), "text": text})
+        scope = str(item.get("evidence_scope") or "UNSPECIFIED").upper().strip()
+        if scope not in {"MARKET", "COMPANY_SHIPMENT", "COMPANY_FOOTPRINT", "NEW_MARKET_SYNTHESIS", "SYNTHESIS", "UNSPECIFIED"}:
+            scope = "UNSPECIFIED"
+        clean.append({"id": new_id, "_deps": item.get("depends_on"), "text": text, "evidence_scope": scope})
 
     if not clean:
         return single_node(query, "no usable questions in the reply")
@@ -686,8 +747,32 @@ def _normalize(parsed: dict, query: str) -> dict:
             if dep not in deps:
                 deps.append(dep)
 
-        questions.append({"id": q["id"], "text": q["text"], "depends_on": deps})
+        if q["evidence_scope"] == "NEW_MARKET_SYNTHESIS":
+            # Preserve required earlier evidence even if the planner forgot edges.
+            for prior in questions:
+                if prior.get("evidence_scope") in {"MARKET", "COMPANY_FOOTPRINT"} and prior["id"] not in deps:
+                    deps.append(prior["id"])
+        questions.append({"id": q["id"], "text": q["text"], "depends_on": deps,
+                          "evidence_scope": q["evidence_scope"]})
 
+    from trade_decision.evidence_quality import product_discovery, product_reference, referenced_ids
+    sources = []
+    for node in questions:
+        refs = referenced_ids(node["text"])
+        for ref in refs:
+            mapped = id_map.get(ref, ref)
+            if mapped in {p["id"] for p in questions[:questions.index(node)]} and mapped not in node["depends_on"]:
+                node["depends_on"].append(mapped)
+        if product_discovery(node["text"]):
+            sources.append(node["id"])
+        elif product_reference(node["text"]):
+            candidates = [r for r in node["depends_on"] if r in sources]
+            if not candidates and len(sources) == 1:
+                candidates = sources[:]
+            if len(candidates) == 1:
+                node["product_from"] = candidates[0]
+                if candidates[0] not in node["depends_on"]:
+                    node["depends_on"].append(candidates[0])
     order = _execution_order(questions)
     return {
         "questions": questions,

@@ -1,4 +1,5 @@
 from __future__ import annotations
+import re
 
 from typing import Any, Callable, Dict, List, Optional
 
@@ -32,6 +33,12 @@ VALID_RESULT_STATUSES = {
 # ============================================================
 # SMALL HELPERS
 # ============================================================
+
+from trade_decision.evidence_quality import (
+    bind_product, result_product, product_reference, product_discovery,
+    referenced_ids, prepare_dependencies, new_market_intent, destination_intent,
+    verify_sql_hs,
+)
 
 def _task_query(
     node: Dict[str, Any],
@@ -483,7 +490,7 @@ def _comtrade_result_is_no_data(result: Dict[str, Any]) -> bool:
     This intentionally does NOT treat executor errors, timeouts, SQL failures,
     pending states, or clarifications as no data. The preferred signal is the
     machine-readable ``trace.meta.data_status`` emitted by comtrade_tool.py.
-    A zero-row successful trace is retained as a backward-compatible fallback.
+    Missing or legacy status is not a sufficient signal.
     """
 
     if str(result.get("executor") or "").upper() != "COMTRADE":
@@ -500,16 +507,11 @@ def _comtrade_result_is_no_data(result: Dict[str, Any]) -> bool:
     if not isinstance(meta, dict):
         meta = {}
 
-    data_status = str(meta.get("data_status") or "").upper().strip()
-    if data_status == "NO_DATA":
-        return True
-    if data_status in {"HAS_DATA", "ERROR"}:
-        return False
-
-    # Backward-compatible signal for older COMTRADE handlers.
-    stage = str(meta.get("stage") or "").lower().strip()
-    rows = data.get("rows")
-    return stage == "success" and isinstance(rows, list) and len(rows) == 0
+    return (
+        str(meta.get("stage") or "").lower().strip() == "success"
+        and str(meta.get("data_status") or "").upper().strip() == "NO_DATA"
+        and not data.get("error") and not result.get("error")
+    )
 
 
 def _execute_comtrade_with_text2sql_fallback(
@@ -549,6 +551,13 @@ def _execute_comtrade_with_text2sql_fallback(
     if not _comtrade_result_is_no_data(primary):
         return primary
 
+    if task.get("bound_product"):
+        expected = task["bound_product"]["comtrade_hs_code"]
+        if not verify_sql_hs((primary.get("data") or {}).get("sql"), [expected]):
+            primary.update(ok=False, text="The product-specific trade scope could not be verified.",
+                           error="PRODUCT_SCOPE_INVALID")
+            return primary
+
     print(
         f"[MINI CONNECTOR] {task_id}: COMTRADE returned NO DATA; "
         "retrying the same market task with TEXT2SQL"
@@ -558,6 +567,10 @@ def _execute_comtrade_with_text2sql_fallback(
     fallback_task["trade_executor"] = "TEXT2SQL"
     fallback_task["fallback_from"] = "COMTRADE"
     fallback_task["fallback_reason"] = "NO_DATA"
+    clarified_query = task.get("shipment_query") or (primary.get("data") or {}).get("executed_question")
+    if clarified_query:
+        fallback_task.update(query=clarified_query, text=clarified_query,
+                             resolved_query=clarified_query)
 
     raw_fallback = route_trade_task(
         task=fallback_task,
@@ -575,6 +588,11 @@ def _execute_comtrade_with_text2sql_fallback(
     fallback["fallback_reason"] = "NO_DATA"
     fallback["primary_executor"] = "COMTRADE"
     fallback["primary_no_data_text"] = str(primary.get("text") or "").strip()
+    if fallback.get("text") and not (fallback.get("pending") or fallback.get("needs_answer")):
+        fallback["text"] = (
+            "No matching country-level statistics were available for this scope. "
+            "The following uses available shipment records instead.\n\n" + fallback["text"]
+        )
 
     # Preserve compact provenance for traces/debugging without changing the
     # user-facing answer or later dependency evidence.
@@ -635,12 +653,35 @@ def _execute_atomic_task(
         )
     ).upper().strip()
 
+    # Product context has already been bound from actual results, not session memory.
+    if task.get("dependency_error"):
+        result = _failure_result(task_id=task_id, executor=executor, error=task["dependency_error"])
+        result["text"] = "This part could not be verified because required product or market evidence was unavailable."
+        return result
+
+    inherited_product = (task.get("parent_node") or {}).get("bound_product")
+    if inherited_product and not task.get("bound_product"):
+        # Flow Builder direct node was resolved from an earlier database result.
+        if task.get("subquery_id") is None or product_reference(_task_query(task)):
+            if task.get("subquery_id") is None:
+                task["bound_product"] = inherited_product
+                task["hs_scope"] = (task.get("parent_node") or {}).get("hs_scope")
+                task["shipment_query"] = (task.get("parent_node") or {}).get("shipment_query")
+            else:
+                bind_product(task, inherited_product)
     # HS scope from the HS layer above: every task of a parent carries the parent's
     # scope (DIRECT, SPLIT subqueries and Thinking-generated work alike).
     if task.get("hs_scope") is None:
         task["hs_scope"] = (
             (task.get("parent_node") or {}).get("hs_scope")
         )
+
+    if executor == "TEXT2SQL" and product_discovery(_task_query(task)):
+        task["discover_product"] = True
+        # Do not use profile-derived scopes as a substitute for discovering the
+        # highest-value category in the user's shipment records.
+        if not re.search(r"\b(?:HS|HTS)(?:\s*codes?)?\s*[:#]?\s*\d{2,16}", _task_query(task), re.I):
+            task["hs_scope"] = {"products": [], "hs_only": []}
 
     # --------------------------------------------------------
     # TEXT2SQL and COMTRADE are one-shot
@@ -685,6 +726,22 @@ def _execute_atomic_task(
                 ),
             )
 
+        result["question"] = _task_query(task)
+        if task.get("bound_product") and result.get("ok"):
+            data = result.get("data") or {}
+            actual_executor = result.get("executor", executor)
+            code = task["bound_product"]["comtrade_hs_code" if actual_executor == "COMTRADE" else "shipment_hs_code"]
+            if not verify_sql_hs(data.get("sql"), [code], comtrade=actual_executor == "COMTRADE"):
+                result.update(ok=False, error="PRODUCT_SCOPE_INVALID",
+                              text="The product-specific trade data could not be verified.")
+            elif actual_executor == "COMTRADE" and len(task["bound_product"]["shipment_hs_code"]) > 6:
+                result["text"] = result["text"] + f"\n\nThese country-level figures cover HS {code}, a broader category than the detailed shipment code {task['bound_product']['shipment_hs_code']}."
+            if result.get("ok"):
+                result["bound_product"] = task["bound_product"]
+        if product_discovery(_task_query(task)) and result.get("ok"):
+            product = result_product(result)
+            if product:
+                result["selected_product"] = product
         return result
 
     # --------------------------------------------------------
@@ -1014,7 +1071,7 @@ def _direct_task(
             ),
 
         "dependency_answers":
-            {},
+            dict(parent_node.get("dependency_answers") or {}),
 
         "matched_capabilities":
             decision.get(
@@ -1098,7 +1155,7 @@ def _split_task(
             dependency
         ]
 
-    return {
+    task = {
         "task_id":
             global_id,
 
@@ -1174,6 +1231,45 @@ def _split_task(
         "parent_node":
             parent_node,
     }
+    # All actual dependencies must be successful. Do not substitute prior profile
+    # data when the step that selected the product was unable to establish it.
+    failed = [d for d,r in dependency_answers.items() if not r.get("ok")]
+    if failed:
+        task["dependency_error"] = "Required predecessor unavailable: " + ", ".join(failed)
+        return task
+    source = subquery.get("product_from")
+    if source:
+        previous = completed_results.get(source) or {}
+        product = previous.get("selected_product") or result_product(previous)
+        if product:
+            bind_product(task, product)
+        else:
+            task["dependency_error"] = "Verified product discovery result unavailable."
+    elif subquery.get("product_dependency_unresolved") or (task["trade_executor"] in ONE_SHOT_EXECUTORS and referenced_ids(task["query"])):
+        task["dependency_error"] = "Unresolved database dependency reference."
+    if task["trade_executor"] == "THINKING" and new_market_intent(task["query"]):
+        market = [r for r in dependency_answers.values()
+                  if r.get("bound_product") and r.get("ok") and
+                  r.get("executor") in ("COMTRADE", "TEXT2SQL") and
+                  re.search(r"\b(?:global import demand|import demand|highest demand|highest global import|rank.*imports?)\b", r.get("question",""), re.I) and
+                  not (r.get("data") or {}).get("company_destination_footprint")]
+        footprints = [r for r in dependency_answers.values()
+                      if r.get("ok") and (r.get("data") or {}).get("company_destination_footprint")]
+        # Explicit product discovery requires consistent, verified evidence.
+        if any(r.get("bound_product") for r in dependency_answers.values()) or source:
+            if not market or not footprints or not all(
+                r.get("bound_product", {}).get("shipment_hs_code") ==
+                market[0]["bound_product"]["shipment_hs_code"] for r in footprints + market
+            ):
+                task["dependency_error"] = "Verified product demand and matching destination footprint required."
+        if footprints:
+            for r in footprints:
+                r = dict(r)
+                r["text"] = str(r.get("text") or "") + "\n\nComplete observed destination list: " + ", ".join(r["data"]["company_destination_footprint"])
+                for key, value in list(task["dependency_answers"].items()):
+                    if value.get("data") == r.get("data"):
+                        task["dependency_answers"][key] = r
+    return task
 
 
 # ============================================================
@@ -1258,7 +1354,7 @@ def _compose_split_text(
     # sq2 THINKING
     #
     # sq2 is already the final business answer.
-    if len(terminal_ids) == 1:
+    if len(terminal_ids) == 1 and all(r.get("ok") for r in completed_results.values()) and not any(r.get("selected_product") for r in completed_results.values()):
 
         terminal_result = (
             completed_results.get(
@@ -1523,6 +1619,7 @@ def execute_trade_parent(
             "no subqueries."
         )
 
+    subqueries = prepare_dependencies(subqueries)
     completed_results: Dict[
         str,
         Dict[str, Any],
@@ -1682,10 +1779,9 @@ def execute_trade_parent(
             final_text,
 
         "ok":
-            all(
-                (completed_results.get(tid) or {}).get("ok", False)
-                for tid in _terminal_subquery_ids(subqueries)
-            ),
+            any(r.get("ok") for r in completed_results.values()),
+        "partial":
+            any(not r.get("ok") for r in completed_results.values()),
 
         "pending":
             False,

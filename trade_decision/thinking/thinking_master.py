@@ -54,7 +54,7 @@ Test from the project root:
 
 .env (optional)
     THINKING_MAX_STEPS            default 5
-    THINKING_MASTER_MAX_TOKENS    default 2000
+    THINKING_MASTER_MAX_TOKENS    default 6000
     THINKING_MASTER_ROWS_PER_STEP default 50   (rows of each text2sql result shown to the master)
     THINK_TAGGER_MAX_TOKENS, THINK_CONNECTOR_MAX_TOKENS, THINK_CONNECTOR_ROWS_PER_STEP
 """
@@ -183,7 +183,7 @@ HOW TO WRITE A SUB-QUESTION
 - Make it complete on its own. Write in the product or HS code, geography, direction
   (imports into / exports from), time period and metric. Take missing product / HS details
   from CONTEXT when the user query clearly refers to them.
-- When CONTEXT contains a known product -> selected HS mapping for the product being analyzed, carry BOTH into the database sub-question and state that the product-description match AND the selected HS scope are required. Never rewrite that confirmed scope as product OR HS.
+- When CONTEXT contains a known product -> selected HS mapping for the product being analyzed, carry BOTH into the database sub-question. Shipment-level matching requires product-description AND selected HS scope; country statistics use HS category only and must disclose that granularity. Never rewrite that confirmed scope as product OR HS.
 - If the user explicitly says “use both HS code and product description”, preserve that requirement in every database sub-question that computes the requested metric.
 - When a formula is needed, define it exactly, for example "share of the top 5 buyers in
   total trade value" or "HHI computed on each buyer's share of total trade value".
@@ -196,9 +196,9 @@ HOW TO WRITE A SUB-QUESTION
   next question depends on them, for example list the markets from EARLIER RESULTS by name.
 
 HOW TO HANDLE RESULTS
-- A failed or empty result: ask a rewritten version that is different (different wording,
-  broader period, product name instead of HS code, simpler metric). Never repeat the same
-  sub-question.
+- A failed result is not no data: do not switch databases, broaden periods or change
+  requested scope to hide a failure. A genuinely empty result may use the orchestrated
+  fallback only; if still empty, state the limitation. Do not claim unverified novelty.
 - A web result marked out_of_scope: do not ask the web for that again.
 - Every sub-question, including a rewrite, uses one step.
 
@@ -262,7 +262,7 @@ def decide_next(query: str, context: Dict[str, Any], steps: List[Dict[str, Any]]
 def _from_text2sql(out: Dict[str, Any]) -> Dict[str, Any]:
     rows = out.get("rows") or []
     if out.get("stage") == "success":
-        status = STATUS_OK if rows else STATUS_EMPTY
+        status = STATUS_OK if rows and out.get("data_status") not in {"NO_DATA", "UNKNOWN"} else STATUS_EMPTY
     else:
         status = STATUS_FAILED
     return {
@@ -298,16 +298,18 @@ def run_step(n: int, decision: Dict[str, Any]) -> Dict[str, Any]:
     tagged = tag(sub_q)
 
     try:
+        if tagged.get("fallback"):
+            # An unavailable semantic router does not authorize using the
+            # shipment source instead of possible country-level statistics.
+            raise RuntimeError("Could not determine the evidence source safely")
         if tagged["tool"] == TOOL_WEB:
             result = _from_web(thinking_webtool.run(sub_q))
         elif tagged["tool"] == TOOL_COMTRADE:
             print(f"[THINKING COMTRADE] {sub_q}")
             comtrade_out = run_comtrade(sub_q)
             data_status = str(comtrade_out.get("data_status") or "").upper().strip()
-            if not data_status and comtrade_out.get("stage") == "success" and not (comtrade_out.get("rows") or []):
-                data_status = "NO_DATA"
-
-            if data_status == "NO_DATA":
+            if (data_status == "NO_DATA" and comtrade_out.get("stage") == "success"
+                    and not comtrade_out.get("error")):
                 upper_q = (sub_q or "").upper()
                 print(f"[THINKING FALLBACK] COMTRADE NO DATA -> TEXT2SQL: {upper_q}")
                 result = _from_text2sql(run_text2sql(upper_q))
@@ -381,6 +383,39 @@ def run(query: str, engine_id: Optional[str],
     try:
         context = read_context(temp_engine_id)
         dbg("THINKING_MASTER CONTEXT", format_context(context))
+
+        # For a verified cross-executor product-specific opportunity request,
+        # use the actual ranked market rows and verified observed destinations.
+        # Do not let Thinking query an unrelated category or invent new markets.
+        from trade_decision.evidence_quality import market_candidates, new_market_intent
+        deps = dependency_answers or {}
+        bound = any(isinstance(v,dict) and v.get("bound_product") for v in deps.values())
+        if bound and new_market_intent(query):
+            memory = context.get("user_memory") or {}
+            profile = memory.get("user_product_info") or memory
+            home_country = profile.get("home_country") if isinstance(profile,dict) else None
+            shortlist = market_candidates(deps, home_country)
+            if shortlist is None:
+                final.update(text="I could not verify both product-specific market demand and the existing destination set, so I cannot recommend a new market reliably.",
+                             error="Unverified market evidence", stopped_reason="required evidence unavailable")
+            else:
+                candidates = shortlist["candidates"]
+                body = ("Based on the available shipment records, your observed export destinations for this HS category are "
+                        + ", ".join(shortlist["existing"]) + ". ")
+                if candidates:
+                    body += "The strongest candidates among the returned markets not in that observed destination set, ranked by import value, are:\n\n"
+                    body += "\n".join(f"- {country}: USD {value:,.2f}" for country,value in candidates)
+                else:
+                    body += "None of the returned positive-demand markets remain after excluding the observed destination set."
+                body += f"\n\nThe demand comparison uses HS {shortlist['market_hs']}."
+                if shortlist["market_hs"] != shortlist["hs"]:
+                    body += f" This is broader than your detailed shipment code HS {shortlist['hs']}."
+                body += " These are leads based on the available records, not proof that your company has never served these markets."
+                if not shortlist["home_country_known"]:
+                    body += " Your home market could not be verified, so confirm that any candidate is an export destination."
+                final.update(text=body, error="", stopped_reason="verified product demand and destination comparison")
+            final.update(seconds=round(time.time()-started,2))
+            return final
 
         stopped = f"step limit reached ({MAX_STEPS})"
         while len(steps) < MAX_STEPS:

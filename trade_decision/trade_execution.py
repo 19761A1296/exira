@@ -111,7 +111,8 @@ Choose TEXT2SQL when the requirement needs any of:
   (my buyers, my shipments, my suppliers, my export prices)
 - ports, states, cities, addresses
 - shipments, declarations, shipment records, shipment counts
-- product-description matching ("cotton yarn", "basmati rice" as text)
+- explicit need for shipment-level product-description matching or detail below HS6;
+  a product name used to identify an HS category is NOT such a need
 - company-level engines: buyer/supplier concentration, buyer
   retention / churn, buyer reactivation, new buyers, saturation,
   premium buyers, etc.
@@ -131,10 +132,25 @@ Choose COMTRADE when the requirement is about countries only:
 - mode of transport, mirror data ("what does China report")
 - the official / reported / national statistics view of a flow
 
+Flow Builder supplies evidence_scope when it knows the atomic evidence grain.
+MARKET means COMTRADE first; COMPANY_SHIPMENT or COMPANY_FOOTPRINT means TEXT2SQL; SYNTHESIS means
+THINKING only when it uses earlier evidence or needs reasoning. A product label
+plus HS code is compatible with COMTRADE, which reports the HS category, not
+exact descriptions. Do not treat product ownership as a firm filter. Rank
+highest demand by total imports from World, not growth unless growth is asked.
+Aggregate destination markets of an origin country's sellers are COMTRADE;
+named firms or exact exclusion of one company's transactions are TEXT2SQL.
+For new market recommendations, collect global demand and company's complete
+existing destinations separately, then compare; do not substitute company sales
+for global import demand. Do not assert novelty without verified footprint.
+If an UNSPECIFIED/mixed parent requires separate evidence, split by grain.
+
 Tie-break rules:
 
-1. If a requirement mentions a company, buyer, seller, supplier firm,
-   port, shipment or "my/our" company trade → TEXT2SQL.
+1. If a requirement actually needs firm transactions, company metrics, individual
+   counterparties, ports or shipment grain → TEXT2SQL. Merely mentioning the
+   user's company or saying "my product" identifies the product, not the seller.
+   Global market demand for products the company sells → COMTRADE.
 2. If a requirement mentions only countries, products / HS codes,
    periods and metrics, and asks for country totals, rankings of
    countries or world figures → COMTRADE.
@@ -478,19 +494,12 @@ The generated subquery graph must always remain acyclic.
 
 IMPORTANT — WHO CAN READ EARLIER RESULTS:
 
-Only THINKING subqueries receive the answers of the subqueries they
-depend on.
+All executors may depend on earlier results. When a database subquery needs a product discovered by an earlier subquery, use depends_on with that source ID. The runtime binds the verified HS scope before execution.
 
-TEXT2SQL and COMTRADE subqueries run ONLY on their own question text.
-They cannot read another subquery's result. Therefore:
+- A dependent TEXT2SQL or COMTRADE subquery may refer to the product identified in an earlier subquery. Explicitly name the source ID, e.g. "product identified in sq1". Do not guess a product or HS code. Independent database queries remain standalone.
+- For new market recommendations, THINKING must depend on both product-specific market demand and the company's complete observed destinations. Do not treat general merchandise as product demand.
+- If discovering the primary product, first return the single highest-value HS category with its code, total_value_usd and shipment_count. Do not invent a product from profile memory.
 
-- A TEXT2SQL or COMTRADE subquery MUST be fully standalone and MUST use
-  depends_on = [].
-- Never write "the countries returned by sq1" (or similar) inside a
-  TEXT2SQL or COMTRADE subquery.
-- When a later step must work on an earlier result set, make that later
-  step a THINKING subquery with depends_on, or keep the whole request in
-  one database executor if its Skeleton can do it in one query.
 
 
 ======================================================================
@@ -516,10 +525,15 @@ the parent in every subquery that needs it:
 - dependency context
 - any other explicit filter
 
-Write every subquery as a complete, standalone question for its
+Write every subquery as a complete question (or an explicit dependency reference) for its
 executor: COMTRADE subqueries name the country (or World), the flow
-(imports / exports), the HS code and the period; TEXT2SQL subqueries
-keep company / product / port wording.
+(imports / exports), the HS code when known, and the period only when it
+is supplied by the parent or a legitimate dependency. TEXT2SQL subqueries
+keep company / product / port wording. If the parent does not specify a
+timeframe, leave it unspecified; do not add "latest available reporting
+period", "latest available period", a month, year, date range, or duration.
+Each executor retains its own existing timeline and analysis defaults.
+A request to report the executed dates is not a timeframe constraint.
 
 
 ======================================================================
@@ -967,8 +981,7 @@ For each parent TRADE node:
 
 7. For SPLIT:
    create sq1, sq2, sq3... with one route each and at least two
-   different routes overall. Only THINKING subqueries may use
-   depends_on; TEXT2SQL / COMTRADE subqueries are standalone.
+   different routes overall. All routes may use depends_on when a previous result supplies input parameters. Explicitly reference the source of a discovered product.
 
 8. Preserve scope.
 
@@ -1142,6 +1155,7 @@ def build_decider_messages(
                 for x in dependencies
                 if str(x).strip()
             ],
+            "evidence_scope": node.get("evidence_scope", "UNSPECIFIED"),
             "context": _extract_decision_context(
                 node
             ),
@@ -1654,6 +1668,8 @@ def normalize_decision(
     # Validate local DAG
     # --------------------------------------------------------
 
+    from trade_decision.evidence_quality import prepare_dependencies
+    subqueries = prepare_dependencies(subqueries)
     seen = set()
 
     for sq in subqueries:
@@ -2007,10 +2023,27 @@ def decide_trade_execution(
         for node in trade_nodes
     ]
 
-    return validate_decider_output(
-        parsed,
-        expected_parent_ids,
-    )
+    validated = validate_decider_output(parsed, expected_parent_ids)
+    # Deterministic enforcement of upstream semantic grain for atomic evidence.
+    # Mixed / unspecified work still uses normal capability-based decomposition.
+    by_id = {str(n.get("id")): n for n in trade_nodes}
+    for decision in validated["decisions"]:
+        node = by_id[decision["parent_id"]]
+        scope = node.get("evidence_scope")
+        required = {"MARKET": "COMTRADE", "COMPANY_SHIPMENT": "TEXT2SQL",
+                    "COMPANY_FOOTPRINT": "TEXT2SQL", "NEW_MARKET_SYNTHESIS": "THINKING", "SYNTHESIS": "THINKING"}.get(scope)
+        # These scopes explicitly denote an atomic supported work item.
+        # A contradictory mixed routing decision must not replace the builder's
+        # evidence boundary or sneak shipment filters into global market totals.
+        atomic = scope in {"MARKET", "COMPANY_FOOTPRINT", "NEW_MARKET_SYNTHESIS"}
+        if required and (atomic or (decision["decision_type"] == "DIRECT"
+                                 and not (scope == "COMPANY_SHIPMENT" and decision["execution_route"] == "THINKING"))):
+            if decision["decision_type"] != "DIRECT" or decision["execution_route"] != required:
+                decision.update(decision_type="DIRECT", execution_route=required, subqueries=[],
+                                composition={"required": False, "mode": "NONE", "instruction": ""},
+                                matched_capabilities=[], matched_engines=[], unsupported_concepts=[],
+                                reason=f"Evidence grain {scope} requires {required}.")
+    return validated
 
 
 # ============================================================

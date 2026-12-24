@@ -13,6 +13,7 @@ from summarizer.web_search import web_search, as_context
 from summarizer.memory_answer import answer_from_memory
 from summarizer.clarify import options_from, answers_question, rejection_message
 from summarizer.answer_recall import summarise_answers, capture
+from summarizer.hs_scope_recall import answer_hs_scope_recall
 from summarizer.captured_response_memory import compact_captured_responses
 from trade_decision.trade_decision_orchestrator import attach_trade_decisions
 from trade_decision.trade_mini_connector import execute_trade_parent
@@ -150,6 +151,10 @@ def trade_succeeded(resp: dict) -> bool:
 
             return False
 
+        if (data.get("meta") or {}).get("data_status") in {"NO_DATA", "UNKNOWN"}:
+            return False
+        if (data.get("meta") or {}).get("data_status") == "INSUFFICIENT_HISTORY":
+            return True
         if "rows" in data:
 
             return bool(data.get("rows"))
@@ -529,6 +534,7 @@ def begin_session(old_session_memory: str = "", user_product_info: str = "",
         raw_resp = ENGINE.send(
             sid,
             execution_question,
+            source="resolved_dependency" if task.get("bound_product") else ("resolved_discovery" if task.get("discover_product") else ("split_task" if task.get("subquery_id") else None)),
             hs_scope=HS.for_route(task.get("hs_scope"), "TEXT2SQL") or {"products": [], "hs_only": []},
         )
         resp = convert_engine_response_for_user(raw_resp, currency_ctx)
@@ -612,19 +618,10 @@ def begin_session(old_session_memory: str = "", user_product_info: str = "",
                         chosen = reply
 
                     else:
-                        chosen = opts[0]
-
-                        print(
-                            rejection_message(
-                                verdict[
-                                    "reason"
-                                ],
-                                chosen,
-                            )
-                        )
+                        return {"status":"FINAL","text":"Clarification could not be verified.","ok":False,"error":"UNRESOLVED_CLARIFICATION"}
 
                 else:
-                    chosen = opts[0]
+                    return {"status":"FINAL","text":"Clarification was not supplied.","ok":False,"error":"UNRESOLVED_CLARIFICATION"}
 
                 print(
                     f"-> {chosen}"
@@ -728,7 +725,7 @@ def begin_session(old_session_memory: str = "", user_product_info: str = "",
                     "needs_answer": False, "error": "COMTRADE task has an empty query.",
                     "generated_questions": []}
 
-        resp = COMTRADE.send(sid, question, hs_contract=HS.comtrade_contract(task.get("hs_scope")))
+        resp = COMTRADE.send(sid, question, source="resolved_dependency" if task.get("bound_product") else ("split_task" if task.get("subquery_id") else None), hs_contract=HS.comtrade_contract(task.get("hs_scope")))
         if resp.get("error"):
             return {"status": "FINAL", "text": "", "ok": False, "pending": False,
                     "needs_answer": False, "error": str(resp["error"]),
@@ -751,11 +748,11 @@ def begin_session(old_session_memory: str = "", user_product_info: str = "",
                     chosen = opts[int(reply) - 1]
                 elif reply:
                     verdict = answers_question(asked, reply)
-                    chosen = reply if verdict["ok"] else opts[0]
                     if not verdict["ok"]:
-                        print(rejection_message(verdict["reason"], chosen))
+                        return {"status":"FINAL","text":"Clarification could not be verified.","ok":False,"error":"UNRESOLVED_CLARIFICATION"}
+                    chosen = reply
                 else:
-                    chosen = opts[0]
+                    return {"status":"FINAL","text":"Clarification was not supplied.","ok":False,"error":"UNRESOLVED_CLARIFICATION"}
                 print(f"-> {chosen}")
                 resp = COMTRADE.send(sid, chosen)
                 state["options"] = render(resp) or state["options"]
@@ -768,13 +765,15 @@ def begin_session(old_session_memory: str = "", user_product_info: str = "",
             state["options"] = render(last) or state["options"]
             said = collect_text(last) or said
 
+        trace = next((m.get("data") for m in reversed(last.get("messages") or [])
+                      if m.get("type") == "answer" and isinstance(m.get("data"), dict)), None)
         return {
             "status": "FINAL",
             "text": said,
-            "ok": trade_succeeded(last),
+            "ok": bool(trace) and (trace.get("meta") or {}).get("stage") == "success" and trade_succeeded(last),
             "pending": False,
             "needs_answer": False,
-            "data": last,
+            "data": trace,
             "generated_questions": [],
         }
 
@@ -1190,9 +1189,22 @@ def begin_session(old_session_memory: str = "", user_product_info: str = "",
 
             else:
 
-                # Every typed question goes to the Analyzer; HS-scope recall
-                # ("which HS did you use?") is handled there as ANSWER_RECALL.
+                # ---- deterministic HS-scope recall ----
                 state["memory"]["hs_cache"] = ENGINE.hs_cache(sid)
+                hs_recall = answer_hs_scope_recall(
+                    text,
+                    current_scope=ENGINE.current_scope(sid),
+                    hs_cache=state["memory"].get("hs_cache") or {},
+                    recent_questions=append_queries,
+                    captured_responses=answers,
+                )
+                if hs_recall is not None:
+                    answer = hs_recall
+                    print(f"\n{answer}\n")
+                    history.append({"role": "USER", "content": text})
+                    history.append({"role": "EXIRA", "content": answer})
+                    history = history[-HISTORY_LIMIT:]
+                    continue
 
                 # ---- resolve, then split, tag and walk ----
 

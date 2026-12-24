@@ -98,6 +98,10 @@ import re
 import time
 import uuid
 from decimal import Decimal
+from trade_decision.evidence_quality import (
+    correct_insufficient_history, contract_hs_codes, verify_sql_hs, sql_hs_scope_error,
+    sql_structure_error, product_reference, comtrade_scope_probe, seasonality_status,
+)
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -157,12 +161,12 @@ MODEL = _env("COMTRADE_MODEL", "GEMINI_MODEL", "google/gemini-2.5-flash")
 
 DEBUG = _env("DEBUG_COMTRADE", "DEBUG_TRADE", "1") not in {"0", "false", "False", ""}
 
-NORMALIZE_MAX_TOKENS = _env_int("COMTRADE_NORMALIZE_MAX_TOKENS", "NORMALIZE_MAX_TOKENS", 1000)
-TRADE_AGENT_MAX_TOKENS = _env_int("COMTRADE_TRADE_AGENT_MAX_TOKENS", "TRADE_AGENT_MAX_TOKENS", 5000)
-FOLLOWUP_AGENT_MAX_TOKENS = _env_int("COMTRADE_FOLLOWUP_AGENT_MAX_TOKENS", "FOLLOWUP_AGENT_MAX_TOKENS", 1200)
-PROMPT_A_MAX_TOKENS = _env_int("COMTRADE_PROMPT_A_MAX_TOKENS", "PROMPT_A_MAX_TOKENS", 22000)
-PROMPT_B_MAX_TOKENS = _env_int("COMTRADE_PROMPT_B_MAX_TOKENS", "PROMPT_B_MAX_TOKENS", 5000)
-PROMPT_C_MAX_TOKENS = _env_int("COMTRADE_PROMPT_C_MAX_TOKENS", "PROMPT_C_MAX_TOKENS", 3500)
+NORMALIZE_MAX_TOKENS = _env_int("COMTRADE_NORMALIZE_MAX_TOKENS", "NORMALIZE_MAX_TOKENS", 3000)
+TRADE_AGENT_MAX_TOKENS = _env_int("COMTRADE_TRADE_AGENT_MAX_TOKENS", "TRADE_AGENT_MAX_TOKENS", 8000)
+FOLLOWUP_AGENT_MAX_TOKENS = _env_int("COMTRADE_FOLLOWUP_AGENT_MAX_TOKENS", "FOLLOWUP_AGENT_MAX_TOKENS", 2500)
+PROMPT_A_MAX_TOKENS = _env_int("COMTRADE_PROMPT_A_MAX_TOKENS", "PROMPT_A_MAX_TOKENS", 30000)
+PROMPT_B_MAX_TOKENS = _env_int("COMTRADE_PROMPT_B_MAX_TOKENS", "PROMPT_B_MAX_TOKENS", 8000)
+PROMPT_C_MAX_TOKENS = _env_int("COMTRADE_PROMPT_C_MAX_TOKENS", "PROMPT_C_MAX_TOKENS", 8000)
 
 MAX_SQL_FIX_ATTEMPTS = _env_int("COMTRADE_MAX_SQL_FIX_ATTEMPTS", "MAX_SQL_FIX_ATTEMPTS", 3)
 TRANSIENT_RETRY_DELAY_SECONDS = float(_env("COMTRADE_VELODB_TRANSIENT_RETRY_DELAY_SECONDS",
@@ -343,14 +347,14 @@ def dbg(label: str, value: Any):
 # Explicit HS digits in the user's words ("HS 0901", "HS codes 0901, 0902", "chapter 09").
 _HS_MENTION_RE = re.compile(
     r"(?i)\b(?:hs|hts|hs\s*code|hs\s*codes|chapter|heading|subheading|commodity\s*code)s?\s*[:#]?\s*"
-    r"(\d{2,10}(?:\s*(?:,|/|and|&|or)\s*\d{2,10})*)"
+    r"(\d{2,16}(?:\s*(?:,|/|and|&|or)\s*\d{2,16})*)"
 )
 
 
 def extract_explicit_hs_codes(text: str) -> List[str]:
     codes: List[str] = []
     for m in _HS_MENTION_RE.finditer(text or ""):
-        codes.extend(re.findall(r"\d{2,10}", m.group(1)))
+        codes.extend(re.findall(r"\d{2,16}", m.group(1)))
     return dedupe_preserve(codes)
 
 
@@ -519,6 +523,14 @@ def clear_pending(sec: Dict[str, Any]):
 # =========================================================
 # LLM
 # =========================================================
+class _LLMReply(str):
+    """Keep provider finish metadata without changing the string API."""
+    def __new__(cls, content, finish_reason=None):
+        obj = super().__new__(cls, content if isinstance(content, str) else "")
+        obj.finish_reason = finish_reason
+        return obj
+
+
 def call_llm(prompt: str, max_tokens: int, temperature: float = 0.0, model: Optional[str] = None) -> str:
     if not OPENROUTER_API_KEY:
         raise RuntimeError("OPENROUTER_API_KEY is not set")
@@ -541,9 +553,18 @@ def call_llm(prompt: str, max_tokens: int, temperature: float = 0.0, model: Opti
     if "error" in data:
         raise RuntimeError(data["error"].get("message", "OpenRouter API error"))
     try:
-        return data["choices"][0]["message"]["content"]
+        choice = data["choices"][0]
+        reason = choice.get("finish_reason") or choice.get("native_finish_reason")
+        if reason == "length":
+            dbg("LLM OUTPUT TRUNCATED", f"finish_reason=length; max_tokens={max_tokens}")
+        return _LLMReply(choice["message"]["content"], reason)
     except (KeyError, IndexError) as exc:
         raise RuntimeError(f"Unexpected OpenRouter response: {data}") from exc
+
+
+def _explicit_years(text: str) -> set[str]:
+    """Protect explicit calendar-year tokens from normalization/history rewrites."""
+    return set(re.findall(r"(?<!\d)(?:19|20)\d{2}(?!\d)", text or ""))
 
 
 def fallback_normalize(text: str) -> str:
@@ -560,7 +581,7 @@ def normalize_user_message(raw_message: str) -> str:
     try:
         out = call_llm(prompt, max_tokens=NORMALIZE_MAX_TOKENS).strip()
         out = strip_markdown_fences(out).strip().strip('"').strip("'")
-        return fallback_normalize(out or raw_message)
+        return fallback_normalize(raw_message if _explicit_years(raw_message) and _explicit_years(raw_message) != _explicit_years(out) else (out or raw_message))
     except Exception:
         return fallback_normalize(raw_message)
 
@@ -689,6 +710,15 @@ def generate_post_execution_followups(session: Dict[str, Any], sec: Dict[str, An
             agent_followups = [q.strip() for q in data.get("followups") or [] if isinstance(q, str) and q.strip()]
         except Exception as exc:
             dbg("FOLLOWUP AGENT FAILED", f"{type(exc).__name__}: {exc}")
+    if not agent_followups:
+        codes = (sec.get("last_trace") or {}).get("verified_hs_codes") or []
+        if codes:
+            scope = "HS " + ", ".join(codes)
+            agent_followups = [
+                f"Which countries have the highest import value for {scope}?",
+                f"Which markets are showing the strongest import growth for {scope}?",
+                f"Which countries are the leading exporters of {scope}?",
+            ]
     followups = finalize_followups(sec, agent_followups)
     if followups:
         store_followups(sec, followups)
@@ -762,7 +792,7 @@ def parse_prompt_a_output(text: str) -> Dict[str, str]:
 
 
 def parse_prompt_b_output(text: str) -> str:
-    raw = strip_markdown_fences(strip_sql_end(text or "")).strip()
+    raw = strip_sql_end(strip_markdown_fences(strip_sql_end(text or ""))).strip()
     m = re.search(r"(?is)\b(?:WITH|SELECT)\b", raw)
     return raw[m.start():].strip() if m else ""
 
@@ -963,53 +993,54 @@ def _availability_prompt_override(info: Dict[str, Any]) -> str:
   example, default, or statement elsewhere in this prompt.
 - NEVER reject or reroute an explicit requested year/month merely because it is
   later than a legacy example. Query the requested period exactly as written.
-- For 'latest', 'recent', 'current', no-timeframe defaults, and rolling windows,
+- For 'latest', 'recent', no-timeframe defaults, and unspecified rolling reporting windows,
   use the runtime anchors above when known. If an anchor is UNKNOWN, determine
   the latest period from the relevant table with MAX(ref_year) / MAX(period_key)
   rather than assuming a fixed calendar year.
+- Explicit 'this year' / 'current year' means the actual current calendar year.
 - Do not state that a period is unavailable before executing the database query.
+- The stateful agent must CONFIRM_QUERY for a concrete country-level task even
+  if the requested period is later than the latest data. NEVER ask the user to
+  switch years in lieu of execution.
+- A company used solely to identify the HS scope is not a company-level task.
+- For SQL generation, aggregate queries must include scope_record_count = COUNT(*)
+  over the exact source scope before analytical eligibility/ranking, not a count
+  of final result rows. When there are no eligible results, return a sentinel
+  with this count and NULL metrics; distinguish zero scope from existing data
+  that fails a threshold or has insufficient history. Do not COALESCE missing
+  evidence to a real zero. In narrative, do not show this internal count unless
+  explicitly requested; never treat an existing positive count as no data.
   Availability is a runtime data fact, not a hardcoded prompt fact.
 """.strip()
 
 
-_NO_DATA_NARRATIVE_MARKERS = (
-    "data for ",
-    " is not yet available",
-    "there is no reported trade matching those criteria",
-    "monthly data is not available",
-    "none met the conditions required for this analysis",
-)
-
-
 def classify_comtrade_data_status(result: Dict[str, Any]) -> Tuple[str, str]:
-    """Return (HAS_DATA|NO_DATA|ERROR, reason) for orchestration.
-
-    ``NO_DATA`` is intentionally separate from technical failure so the outer
-    Mini Connector can fall back to shipment Text2SQL only when the country-level
-    database genuinely has no usable result for the requested scope.
-    """
-
+    """Classify only successful SQL evidence; never trust generated prose."""
     stage = str(result.get("stage") or "").strip().lower()
-    if stage != "success":
+    if stage != "success" or result.get("error"):
         return "ERROR", stage or "unknown_stage"
-
-    rows = result.get("rows") or []
-    narrative = str(result.get("narrative") or "").strip().lower()
-
+    rows = result.get("rows")
+    if not isinstance(rows, list):
+        return "ERROR", "missing_sql_result"
+    if result.get("season_status") in {"INSUFFICIENT_HISTORY","UNKNOWN"}:
+        return result["season_status"], "seasonality_evidence"
     if not rows:
+        if result.get("scope_probe_attempted"):
+            count = result.get("scope_probe_count")
+            if count == 0: return "NO_DATA", "verified_zero_scope_records"
+            if isinstance(count, (int,float,Decimal)) and count > 0:
+                return "NO_QUALIFYING_RESULTS", "positive_scope_no_eligible_rows"
+            return "UNKNOWN", "source_scope_count_unverified"
         return "NO_DATA", "zero_rows"
-
-    # Prompt C uses standardized no-data language. This also catches aggregate
-    # queries that return one COALESCE(..., 0) row even when no underlying records
-    # exist for the requested period.
-    if (
-        ("data for " in narrative and " is not yet available" in narrative)
-        or "there is no reported trade matching those criteria" in narrative
-        or "monthly data is not available" in narrative
-        or "none met the conditions required for this analysis" in narrative
+    # SQL can return a sentinel for aggregate/filtered queries. A real 0 value
+    # or lack of qualifying candidates does not establish missing source data.
+    counts = [next((v for k, v in row.items() if str(k).lower() == "scope_record_count"), None)
+              for row in rows if isinstance(row, dict)]
+    if len(counts) == len(rows) and counts and all(
+        isinstance(v, (int, float, Decimal)) and not isinstance(v, bool) and v == 0
+        for v in counts
     ):
-        return "NO_DATA", "narrative_no_data"
-
+        return "NO_DATA", "zero_scope_records"
     return "HAS_DATA", "rows_returned"
 
 
@@ -1072,6 +1103,19 @@ def execute_prompt_pipeline(final_query_text: str,
     else:
         contract, pre_trace = comtrade_ref.precheck(final_query_text, run_sql, call_llm)
     dbg("PRE-CHECK", {k: v for k, v in pre_trace.items() if k not in ("extracted",)})
+    if pre_trace.get("unresolved"):
+        return _pipeline_result("scope_unresolved", narrative="The country scope could not be confirmed.",
+                                error="Unresolved country scope", pre_check=pre_trace)
+    if (pre_trace.get("error") or str(pre_trace.get("cache") or "").startswith("no reference data:")
+            or (pre_trace.get("unit_check") or {}).get("error")):
+        return _pipeline_result("precheck_failure", narrative="The trade-statistics scope could not be verified.",
+                                error="Reference or unit precheck failed", pre_check=pre_trace)
+    scope_kind = (pre_trace.get("extracted") or {}).get("product_scope_type")
+    if "extracted" in pre_trace and not contract_hs_codes(final_query_text) and scope_kind not in {"ALL_PRODUCTS", "DISCOVERY", "SPECIFIC"}:
+        return _pipeline_result("scope_unresolved", narrative="The product scope could not be verified.", error="Missing product scope classification", pre_check=pre_trace)
+    if not contract_hs_codes(final_query_text) and scope_kind == "SPECIFIC":
+        return _pipeline_result("scope_unresolved", narrative="The product's HS code could not be established, so product-specific country statistics cannot be verified.",
+                                error="Unresolved product scope", pre_check=pre_trace)
     result = _execute_query(with_entity_contract(final_query_text, contract))
     result["pre_check"] = pre_trace
     return result
@@ -1092,16 +1136,62 @@ def _execute_query(final_query_text: str) -> Dict[str, Any]:
             return _pipeline_result("prompt_a_no_sql", narrative="No SQL could be prepared for this question.",
                                     prompt_a_raw=a_raw, prompt_a_parts=a_parts, error="Prompt A did not produce SQL")
 
+        expected_hs = contract_hs_codes(final_query_text)
+        generation_truncated = getattr(a_raw, "finish_reason", None) == "length"
+        if not expected_hs and product_reference(strip_hs_contract(final_query_text)):
+            return _pipeline_result("scope_unresolved", narrative="The product HS code could not be established.",
+                                    error="Unresolved product scope")
         for attempt_idx in range(1, MAX_SQL_FIX_ATTEMPTS + 1):
-            ok, rows, cols, err = run_sql(sql_to_run)
+            # Reject truncated/incomplete text before attempting SQL or HS
+            # validation. A provider length stop is not verified SQL evidence
+            # even when the returned prefix happens to look syntactically valid.
+            structure_error = ("model response stopped at the token limit"
+                               if generation_truncated else sql_structure_error(sql_to_run))
+            scope_error = (sql_hs_scope_error(sql_to_run, expected_hs)
+                           if expected_hs and not structure_error else "")
+            if structure_error:
+                err = "SQL_STRUCTURE_INVALID: " + structure_error
+                ok, rows, cols = False, [], []
+            elif scope_error:
+                err = ("PRODUCT_SCOPE_INVALID: " + scope_error +
+                       "; required HS scope: " + ", ".join(expected_hs))
+                ok, rows, cols = False, [], []
+            else:
+                ok, rows, cols, err = run_sql(sql_to_run)
             if ok:
-                rows = convert_decimals(rows)
+                rows = correct_insufficient_history(convert_decimals(rows))
                 rows, cols = comtrade_ref.enrich_rows(rows, cols, run_sql)   # codes → names, before Prompt C
                 dbg("ROW COUNT", f"{len(rows)} rows, cols = {cols}")
-                narrative, visualization, c_raw = _narrate(final_query_text, a_parts, sql_to_run, rows, cols)
+                probe_attempted = not rows
+                probe_count = None
+                if probe_attempted:
+                    probe = comtrade_scope_probe(sql_to_run)
+                    if probe:
+                        probe_ok, probe_rows, _, _ = run_sql(probe)
+                        if probe_ok and probe_rows:
+                            value = probe_rows[0].get("scope_record_count")
+                            if isinstance(value,(int,float,Decimal)) and not isinstance(value,bool) and value >= 0:
+                                probe_count = value
+                data_status, _ = classify_comtrade_data_status({"stage": "success", "rows": rows,
+                    "scope_probe_attempted":probe_attempted,"scope_probe_count":probe_count})
+                if data_status == "NO_DATA":
+                    narrative = "No reported country-level trade was found for the requested scope and period."
+                    visualization, c_raw = default_visualization([], []), ""
+                elif data_status in {"UNKNOWN","NO_QUALIFYING_RESULTS"}:
+                    narrative = ("No results qualified for the requested analysis, although matching trade records exist." if data_status == "NO_QUALIFYING_RESULTS"
+                                 else "The requested analysis returned no qualifying results, but the underlying trade-record availability could not be verified.")
+                    visualization, c_raw = default_visualization([], []), ""
+                else:
+                    narrative, visualization, c_raw = _narrate(final_query_text, a_parts, sql_to_run, rows, cols)
+                seasonal = bool(re.search(r"\b(?:seasonal|seasonality|peak month|trough month)\b", strip_hs_contract(final_query_text), re.I))
+                season_status = seasonality_status(rows) if seasonal and data_status == "HAS_DATA" else None
+                if season_status in {"INSUFFICIENT_HISTORY","UNKNOWN"}:
+                    narrative = "The reported trade history does not establish sufficient recurring monthly observations to verify a reliable seasonal pattern."
+                    visualization = default_visualization([], [])
                 dbg("ANSWER", narrative)
                 return _pipeline_result("success", narrative=narrative, visualization=visualization,
                                         sql=sql_to_run, rows=rows, cols=cols, attempts=attempts,
+                                        scope_probe_attempted=probe_attempted, scope_probe_count=probe_count, season_status=season_status,
                                         prompt_a_raw=a_raw, prompt_a_parts=a_parts, prompt_c_raw=c_raw)
 
             attempts.append({"sql": sql_to_run, "error": err})
@@ -1120,6 +1210,14 @@ def _execute_query(final_query_text: str) -> Dict[str, Any]:
                 continue
 
             if attempt_idx == MAX_SQL_FIX_ATTEMPTS:
+                if err.startswith("PRODUCT_SCOPE_INVALID"):
+                    return _pipeline_result("scope_unresolved", narrative="The product-specific trade statistics could not be verified.",
+                                            sql=sql_to_run, attempts=attempts, prompt_a_raw=a_raw, prompt_a_parts=a_parts, error=err)
+                if err.startswith("SQL_STRUCTURE_INVALID"):
+                    return _pipeline_result("sql_generation_failure",
+                                            narrative="The trade-statistics query could not be completed.",
+                                            sql=sql_to_run, attempts=attempts, prompt_a_raw=a_raw,
+                                            prompt_a_parts=a_parts, error=err)
                 return _pipeline_result("sql_execution_failure", narrative="SQL execution failed.",
                                         sql=sql_to_run, attempts=attempts, prompt_a_raw=a_raw,
                                         prompt_a_parts=a_parts, error=err)
@@ -1135,8 +1233,10 @@ def _execute_query(final_query_text: str) -> Dict[str, Any]:
             ), max_tokens=PROMPT_B_MAX_TOKENS)
             fixed = parse_prompt_b_output(b_raw)
             dbg("SQL FROM PROMPT B", fixed or "(empty)")
-            if fixed:
-                sql_to_run = fixed
+            # An empty/truncated repair is itself a generation failure, not
+            # a reason to resend the previous failed statement to the database.
+            sql_to_run = fixed
+            generation_truncated = getattr(b_raw, "finish_reason", None) == "length"
 
         return _pipeline_result("unknown_failure", narrative="Execution failed.", sql=sql_to_run,
                                 attempts=attempts, prompt_a_raw=a_raw, prompt_a_parts=a_parts,
@@ -1312,8 +1412,12 @@ def _chat_impl(sid: str, session: Dict[str, Any], sec: Dict[str, Any],
         sec["active_hs_contract"] = ""
     contract = sec.get("active_hs_contract") or ""
 
+    if source == "split_task":
+        clear_pending(sec)
+        sec["state"] = STATE_READY
+
     # A clicked follow-up is already an executable question.
-    if source == "followup":
+    if source in {"followup", "resolved_dependency"}:
         append_turn(sec, "user", raw_message)
         clear_pending(sec)
         return _country_gate(sid, sec, with_hs_contract(raw_message, contract), raw_message, [])
@@ -1356,8 +1460,17 @@ def _chat_impl(sid: str, session: Dict[str, Any], sec: Dict[str, Any],
     if action != "ASK_CLARIFICATION":
         clarification_q = None
 
+    # A product-specific request must never become a total merchandise query.
+    required_codes = contract_hs_codes(with_hs_contract(agent_message, contract))
+    named_products = agent_out.get("product_terms") or ([agent_out.get("product_term")] if agent_out.get("product_term") else [])
+    if not required_codes and action == "CONFIRM_QUERY" and (named_products or product_reference(agent_message)):
+        action = "ASK_CLARIFICATION"
+        final_query_text = None
+        clarification_q = "Which HS code should I use for this product?"
+        assistant_text = "I need the product's HS code to analyze its market demand accurately."
+
     # A clarification answer fills one slot of the original query; keep the original verbatim.
-    if clarification_resume:
+    if clarification_resume and (required_codes or not (named_products or product_reference(original_query))):
         action = "CONFIRM_QUERY"
         final_query_text = agent_message
         clarification_q = None
@@ -1369,6 +1482,13 @@ def _chat_impl(sid: str, session: Dict[str, Any], sec: Dict[str, Any],
     if current_explicit_hs and final_query_text:
         if not set(current_explicit_hs).issubset(set(extract_explicit_hs_codes(final_query_text))):
             final_query_text = agent_message if clarification_resume else raw_message
+
+    if final_query_text and required_codes and contract:
+        final_query_text = agent_message if clarification_resume else raw_message
+
+    if final_query_text and _explicit_years(agent_message) and (
+            _explicit_years(agent_message) != _explicit_years(final_query_text)):
+        final_query_text = agent_message
 
     messages: List[Dict[str, Any]] = [msg_answer(assistant_text)]
     append_turn(sec, "assistant", assistant_text)
@@ -1433,10 +1553,13 @@ def _confirm_impl(sid: str, session: Dict[str, Any], sec: Dict[str, Any], decisi
     result = execute_prompt_pipeline(final_query_text, pre_checked=pre_checked)
     trace = {
         "route": "COMTRADE",
+        "executed_question": shown_query,
         "prompt_a_parts": result.get("prompt_a_parts") or {},
         "prompt_a_raw": result.get("prompt_a_raw") or "",
         "prompt_c_raw": result.get("prompt_c_raw") or "",
         "sql": result.get("sql") or "",
+        "verified_hs_codes": contract_hs_codes(final_query_text) if result.get("stage") == "success" else [],
+        "verified_market_rows": (result.get("rows") or [])[:RESULT_ROWS_TRACE_LIMIT],
         "rows_preview": (result.get("rows") or [])[:RESULT_ROWS_TRACE_LIMIT],
         "rows": (result.get("rows") or [])[:RESULT_ROWS_TRACE_LIMIT],
         "visualization": result.get("visualization") or default_visualization(result.get("rows") or [],
@@ -1470,7 +1593,11 @@ def _confirm_impl(sid: str, session: Dict[str, Any], sec: Dict[str, Any], decisi
         "error": result.get("error"),
     })
     followups = generate_post_execution_followups(session, sec)
-    messages = [msg_answer(narrative, data=trace)]
+    codes = trace.get("verified_hs_codes") or []
+    shown = narrative
+    if codes and trace["meta"]["data_status"] == "HAS_DATA":
+        shown += "\n\n**Data coverage:** Country-level trade statistics for HS " + ", ".join(codes) + " from UN Comtrade; buyer and seller names are not part of these aggregate records."
+    messages = [msg_answer(shown, data=trace)]
     if followups:
         messages.append(msg_followup(followups, title="Follow-up questions:"))
     return _response(sid, sec, messages)

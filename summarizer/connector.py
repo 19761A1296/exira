@@ -84,7 +84,7 @@ URL = "https://openrouter.ai/api/v1/chat/completions"
 MODEL = os.getenv("MODEL_CONNECTOR")
 REWRITE_MAX_TOKENS = int(os.getenv("CONNECTOR_REWRITE_MAX_TOKENS", "3000"))
 COMBINE_MAX_TOKENS = int(os.getenv("CONNECTOR_COMBINE_MAX_TOKENS", "12000"))
-ANSWER_CHARS = int(os.getenv("CONNECTOR_ANSWER_CHARS", "8000"))
+ANSWER_CHARS = int(os.getenv("CONNECTOR_ANSWER_CHARS", "3000"))
 CONNECTOR_RETRY_MAX_TOKENS = int(os.getenv("CONNECTOR_RETRY_MAX_TOKENS", "16000"))
 CONNECTOR_DEPENDENCY_HARD_LIMIT = int(os.getenv("CONNECTOR_DEPENDENCY_HARD_LIMIT", "50000"))
 PRINT_CONNECTOR = (os.getenv("PRINT_CONNECTOR", "1") or "").strip() not in {"0", "false", "False", ""}
@@ -149,6 +149,8 @@ ACCURACY
   rules below rather than hiding them.
 - Do not change the meaning of any individual answer.
 - Do not resolve contradictions by inventing new facts.
+- Never present overall merchandise trade as a substitute for a product-specific question, even as a directional lead. For an unavailable branch, state the limitation without inventing a recommendation. Do not convert a primary HS-category total to a single named product's sales. Explicitly distinguish broader HS6 market statistics from detailed shipment codes.
+- Include all available verified data coverage notes at the end, never fabricate coverage that was not supplied.
 
 ORDER
 - Follow the user's original order.
@@ -301,6 +303,16 @@ USER-FACING ANALYTICS (CRITICAL)
   a new interpretation.
 - When TECHNICAL DETAILS EXPLICITLY REQUESTED is YES, show only the technical detail
   the user actually asked for. Do not dump every available formula or diagnostic.
+- Never narrate matching product descriptions, authoritative HS scopes, database
+  filters, lookup logic, internal contracts, or "observed monthly periods".
+  Say e.g. "Your company exported caffeine to Malaysia in December" rather
+  than "shipments matching product-description criteria and authoritative HS scopes".
+- Say "There is not enough history to establish a trend" when insufficient
+  observations exist, never "stable demand due to insufficient periods".
+- Distinguish global market imports from your company's exports and report
+  the actual period; explain shipment-data fallback if supplied. Never recommend
+  a definitely new market unless existing destinations were actually verified.
+- No repeated "As per our trade records" boilerplate or redundant no-data sentences.
 - Never expose internal analytical-engine names, implementation rules, thresholds,
   SQL formulas or system methodology unless the user explicitly asks how the
   calculation/method works.
@@ -314,6 +326,10 @@ DATA COVERAGE NARRATION (CRITICAL)
   1. how many matching trade records supported the analysis, and
   2. the supplied completeness percentages for buyer name, seller name, quantity,
      and/or unit of measure.
+- Consolidate country coverage, primary/mirror source, update dates and missing
+  fields into one Data coverage footer, with distinct scopes where needed. Never sum
+  potentially overlapping counts across subquestions. Do not repeat Mirror data or
+  Country coverage as a second heading when the same facts are already included.
 - Preserve every supplied matching-record count and percentage exactly. Do not
   recalculate, round, infer, or invent any number.
 - Prefer a conversational sentence such as:
@@ -338,21 +354,11 @@ COUNTRY COVERAGE LINE (CRITICAL)
       **Country coverage:** Mexico imports: own customs data Dec 2025 - Sep 2026;
       Oct 2026 - Nov 2026 from partner-country records. India exports: from buying
       countries' import records only.
-- Keep it at the very end of that answer, after the **Data coverage:** narration,
-  starting with "**Country coverage:**". You may lightly smooth the wording, but keep
+- Merge into the final **Data coverage:** paragraph; do not repeat it as a standalone
+  heading. You may lightly smooth the wording, but keep
   every country, month range and source description exactly; never add, drop or
   merge months, and never explain the method behind it.
-- When several sub-questions carry country coverage lines, keep one line per
-  sub-question and name its scope briefly; drop exact duplicates.
-
-MIRROR DATA LINE (CRITICAL)
-- A trade answer may also end with a line such as:
-      **Mirror data:** India and China do not report their own customs data, so their
-      figures here come only from partner countries' records.
-- Keep it as the very LAST line of the answer, after **Data coverage:** and
-  **Country coverage:**, starting with "**Mirror data:**". Keep every country named;
-  do not reword it into a warning, and do not repeat it per sub-question: when
-  several sub-questions carry one, write a single line naming every country once.
+- Keep distinct source coverage scopes clearly identified, and drop exact duplicates.
 
 WEB SOURCES / URL PRIVACY (CRITICAL)
 - Web-grounded facts may be used in the answer, but the final UI response MUST NOT
@@ -463,9 +469,8 @@ Before returning the response, silently verify all of the following:
     **Data coverage:** narration, preserving all supplied record counts and
     percentages without raw field names.
 11. Data coverage is one natural sentence, not a mechanical metadata line.
-11b. If a **Country coverage:** line was supplied, it is kept at the end with every
-    country and month range unchanged.
-11c. If a **Mirror data:** line was supplied, it is the last line, with every country named.
+11b. If country coverage was supplied, incorporate it in the Data coverage footer
+    with every country and month range unchanged.
 12. No URLs, hyperlinks, source/reference lists or citation links are visible.
 13. No internal schema, table name, column count or column/field inventory is exposed.
 14. The answer is concise and easy for a busy business user to scan without sacrificing
@@ -578,7 +583,7 @@ def _remove_unrequested_technical_details(text: str, question: str) -> str:
     # decimal points inside values such as 0.03 are not treated as boundaries.
     paragraphs = []
     for paragraph in re.split(r"\n\s*\n", text):
-        sentences = re.split(r"(?<=[.!?])\s+", paragraph.strip()) if paragraph.strip() else []
+        sentences = re.split(r"(?<=[.!?])[ \t]+", paragraph.strip()) if paragraph.strip() else []
         kept = []
         for sentence in sentences:
             low = sentence.strip().lower()
@@ -594,13 +599,13 @@ def _remove_unrequested_technical_details(text: str, question: str) -> str:
     text = "\n\n".join(paragraphs)
 
     # Remove diagnostic clauses while keeping the surrounding business statement.
-    r2_token = r"(?:R\s*(?:\^?2|²)|R[- ]?squared)"
-    hhi_token = r"(?:HHI|Herfindahl(?:-Hirschman)?(?:\s+Index)?)"
+    r2_token = r"(?<![\w-])(?:R[ 	]*(?:\^?[ 	]*2|²)|R[- ]?squared)(?![\w-])"
+    hhi_token = r"(?<![\w-])(?:HHI|Herfindahl(?:-Hirschman)?(?:[ 	]+Index)?)(?![\w-])"
     numberish = r"[-+]?\d[\d,]*(?:\.\d+)?%?"
 
     text = re.sub(
         rf"(?i)\s*,?\s*(?:with|at|having|showing|based\s+on)?\s*"
-        rf"(?:an?\s+)?{r2_token}\s*(?:of|=|:)?\s*{numberish}",
+        rf"(?:an?\s+)?{r2_token}(?:[ \t]+(?:of[ \t]+)?|[ \t]*[=:][ \t]*){numberish}",
         "",
         text,
     )
@@ -612,7 +617,7 @@ def _remove_unrequested_technical_details(text: str, question: str) -> str:
     )
     text = re.sub(
         rf"(?i)\s*,?\s*(?:monthly\s+)?(?:regression\s+)?"
-        rf"(?:slope|intercept)\s*(?:of|=|:)?\s*(?:USD\s*)?{numberish}(?:\s*/\s*month)?",
+        rf"(?<![\w-])(?:slope|intercept)(?![\w-])\s*(?:of|=|:)?\s*(?:USD\s*)?{numberish}(?:\s*/\s*month)?",
         "",
         text,
     )
@@ -775,13 +780,9 @@ def _humanize_raw_coverage_blocks(text: str, question: str) -> str:
     if not text:
         return ""
 
-    null_match = _RAW_NULL_COVERAGE_RE.search(text)
-    if null_match:
-        narration = _build_data_coverage_narration(null_match)
-        a, b = null_match.span()
-        out = text[:a] + (("\n\n" + narration) if narration else "") + text[b:]
-        text = re.sub(r"\n{3,}", "\n\n", out).strip()
-
+    text = _RAW_NULL_COVERAGE_RE.sub(
+        lambda m: "\n\n" + _build_data_coverage_narration(m), text
+    )
     return re.sub(r"\n{3,}", "\n\n", text).strip()
 
 
@@ -879,7 +880,7 @@ def _derive_contextual_title(question: str) -> str:
     if not cleaned:
         cleaned = q
     if len(cleaned) > 110:
-        cleaned = cleaned[:107].rstrip(" ,;:-") + "..."
+        return "Trade analysis overview"
     return cleaned[:1].upper() + cleaned[1:]
 
 
@@ -897,85 +898,57 @@ def _ensure_top_contextual_heading(text: str, question: str) -> str:
 
 
 
-_TERMINAL_R_WORD_RE = re.compile(r"\b[A-Za-z][A-Za-z'-]{2,}\b")
+# A narrow, presentation-only check for unmistakable truncated month names.
+# Do not add an r to arbitrary words, brands or product names.
+_MONTH_SHORT_RE = re.compile(r"\b(?:Septembe|Octobe|Novembe|Decembe)\b")
+def _restore_dropped_terminal_r_from_sources(text: str, source_answers: str = "") -> str:
+    # Legacy entry point preserved. The old arbitrary source token replacement
+    # could change valid "trade" to "trader"; never perform that transformation.
+    return _MONTH_SHORT_RE.sub(lambda m: m.group(0) + "r", str(text or ""))
 
-def _restore_dropped_terminal_r_from_sources(text: str, source_answers: str) -> str:
-    """Restore a terminal ``r`` only when the exact full word exists upstream.
+def _business_prose(text: str, question: str) -> str:
+    text = re.sub(r"(?im)^(?:As per our trade records,)[ \t]*([a-z])",
+                  lambda m: m.group(1).upper(), text)
+    text = re.sub(
+        r"(?i)[ \t]+matching (?:both )?(?:the )?product[- ]description criteria"
+        r"(?: and (?:the )?(?:authoritative|resolved|selected) HS scopes?)?", "", text)
+    text = re.sub(r"(?i)\bobserved monthly periods?\b",
+                  lambda m: "months of data" if m.group(0).lower().endswith("s") else "month of data", text)
+    text = re.sub(r"(?i)\b(?:STABLE DEMAND|STABLE TREND|STABLE)"
+                  r"\s+due to (?:insufficient|too few) (?:observed )?(?:periods|months|data)"
+                  r"(?: to compute a regression trend)?",
+                  "insufficient history to establish a trend", text)
+    text = re.sub(r"(?i), resulting in a classification of insufficient history to establish a trend",
+                  "; this is not enough to establish a trend", text)
+    return text
 
-    This is a conservative presentation guard for an observed connector-model typo
-    where ordinary words such as ``Over`` / ``October`` / ``September`` occasionally
-    arrive in the polished final answer as ``Ove`` / ``Octobe`` / ``Septembe``.
-
-    The guard never guesses from a dictionary and never invents a spelling. A repair
-    is eligible only when:
-      * the source answers contain the exact same token plus a final ``r``;
-      * the shortened token itself is not present in the source answers; and
-      * exactly one source token maps to that shortened form.
-
-    This keeps company names, ports, products, HS codes and numbers untouched.
-    """
-    text = str(text or "")
-    source_answers = str(source_answers or "")
-    if not text or not source_answers:
+_COVERAGE_LINE = re.compile(
+    r"(?im)^\s*\*\*(Data coverage|Country coverage|Mirror data):?\*\*:?[ \t]*(?:\n[ \t]*)?([^\n]+)"
+)
+def _consolidate_coverage(text: str) -> str:
+    notes = []
+    seen = set()
+    matches = list(_COVERAGE_LINE.finditer(text))
+    # Only remove mirror restatement if the same country and exclusive partner
+    # source is already documented; retain distinct source qualifications.
+    country_notes = [m.group(2) for m in matches if m.group(1).lower() == "country coverage"]
+    for m in matches:
+        note = m.group(2).strip().rstrip(".")
+        if m.group(1).lower() == "mirror data":
+            country = re.match(r"([A-Za-z][A-Za-z ]+?) does not report", note, re.I)
+            if country and any(
+                re.search(r"\b"+re.escape(country.group(1))+r"\b", c, re.I)
+                and re.search(r"(?:partner|buying|selling) countr(?:y|ies)", c, re.I)
+                and re.search(r"\bonly\b", c, re.I) for c in country_notes
+            ) and not re.search(r"\d", note):
+                continue
+        key = re.sub(r"\s+", " ", note).casefold()
+        if key and key not in seen:
+            seen.add(key); notes.append(note)
+    if not matches:
         return text
-
-    source_tokens = _TERMINAL_R_WORD_RE.findall(source_answers)
-    source_lower = {token.casefold() for token in source_tokens}
-
-    candidates = {}
-    ambiguous = set()
-    for token in source_tokens:
-        low = token.casefold()
-        if len(token) < 4 or not low.endswith("r"):
-            continue
-        short = low[:-1]
-        if short in source_lower:
-            continue
-        previous = candidates.get(short)
-        if previous is None:
-            candidates[short] = token
-        elif previous.casefold() != low:
-            ambiguous.add(short)
-
-    for short in ambiguous:
-        candidates.pop(short, None)
-
-    if not candidates:
-        return text
-
-    repaired = []
-
-    def repl(match: re.Match) -> str:
-        token = match.group(0)
-        full = candidates.get(token.casefold())
-        if not full:
-            return token
-
-        # Preserve the final answer's casing style while restoring only the r.
-        if token.isupper():
-            replacement = full.upper()
-        elif token[:1].isupper() and token[1:].islower():
-            replacement = full[:1].upper() + full[1:].lower()
-        elif token.islower():
-            replacement = full.lower()
-        else:
-            replacement = full
-
-        if replacement != token:
-            repaired.append((token, replacement))
-        return replacement
-
-    out = _TERMINAL_R_WORD_RE.sub(repl, text)
-    if repaired:
-        unique = []
-        seen = set()
-        for bad, good in repaired:
-            key = (bad, good)
-            if key not in seen:
-                seen.add(key)
-                unique.append(f"{bad}->{good}")
-        _log("terminal-r guard restored", ", ".join(unique))
-    return out
+    body = _COVERAGE_LINE.sub("", text).strip()
+    return body + "\n\n**Data coverage:** " + ". ".join(notes) + "."
 
 def _finalize_user_visible_answer(text: str, question: str) -> str:
     """Final deterministic UI guard shared by combine and fallback paths."""
@@ -993,6 +966,9 @@ def _finalize_user_visible_answer(text: str, question: str) -> str:
     text = _strip_web_sources_and_urls(text)
     text = _remove_unrequested_technical_details(text, question)
     text = _humanize_internal_field_names(text)
+    text = _business_prose(text, question)
+    text = _consolidate_coverage(text)
+    text = _restore_dropped_terminal_r_from_sources(text)
     text = _clean_final_answer(text)
     return _ensure_top_contextual_heading(text, question)
 
@@ -1264,6 +1240,9 @@ class FlowRun:
         self.queue = [qid for level in self.flow.get("order", []) for qid in level]
         self.multi = len(self.questions) > 1
         self.answers = {}          # qid -> text shown to the user (polished)
+        self.partial_nodes = set()
+        self.trade_products = {}     # verified structured database product evidence
+        self.trade_parts = {}        # unpolished execution parts
         self.raw_answers = {}      # qid -> unpolished text, for dependent nodes
         self.asked = {}            # qid -> the question actually sent
         self.failed = []           # qids that produced nothing
@@ -1294,7 +1273,7 @@ class FlowRun:
         """Call after an HS domain pick. Retries the same node from the top."""
         return self._walk()
 
-    def supply_answer(self, text: str) -> dict:
+    def supply_answer(self, text: str, *, ok: bool = True, trace: dict | None = None) -> dict:
         """Record the paused node's answer and carry on.
 
         Call this after a clarification: the caller sent the user's reply to the
@@ -1308,8 +1287,18 @@ class FlowRun:
         qid = self.queue[self.position]
         text = (text or "").strip()
 
-        if text:
-            node = self.questions.get(qid) or {}
+        node = self.questions.get(qid) or {}
+        if ok and isinstance(trace,dict) and trace.get("selected_product"):
+            if not hasattr(self,"trade_products"): self.trade_products={}
+            self.trade_products[qid]=trace["selected_product"]
+        if node.get("evidence_scope") == "COMPANY_FOOTPRINT":
+            footprint = (trace or {}).get("company_destination_footprint")
+            if not footprint:
+                ok = False
+                text = "I could not verify the complete list of your company's current export destinations."
+            else:
+                text += "\n\nComplete observed destination list within shipment coverage: " + ", ".join(footprint)
+        if text and ok:
             shown = text
             if str(node.get("route") or "TRADE").upper() == "TRADE":
                 shown = _polish_trade_text(
@@ -1322,15 +1311,7 @@ class FlowRun:
             _log(f"{qid} answered after a clarification")
         else:
             self.failed.append(qid)
-            blocked = dependants_of(self.flow, qid)
-            if blocked:
-                self.stopped_reason = (
-                    "Nothing came back for that part, and the rest of your "
-                    "question depends on it, so I stopped there."
-                )
-                _log(f"{qid} empty after a clarification and {blocked} depend on it")
-                return self._stopped()
-            _log(f"{qid} empty after a clarification, nothing depends on it")
+            self.answers[qid] = text or "The trade scope could not be confirmed."
 
         self.position += 1
         return self._walk()
@@ -1342,6 +1323,31 @@ class FlowRun:
             qid = self.queue[self.position]
             node = self.questions[qid]
 
+            # Failed predecessors block only their dependants, not independent
+            # evidence branches. Never turn an empty company footprint into proof
+            # that a destination is new.
+            missing = [d for d in node.get("depends_on", []) if d in self.failed or
+                       (d in (getattr(self,"partial_nodes",set()) or set()) and
+                        not (node.get("product_from")==d and (getattr(self,"trade_products",{}) or {}).get(d)))]
+            if node.get("evidence_scope") == "NEW_MARKET_SYNTHESIS":
+                scopes = {self.questions[d].get("evidence_scope") for d in node.get("depends_on", [])
+                          if d in self.answers and d not in self.failed and d in self.questions}
+                if not {"MARKET", "COMPANY_FOOTPRINT"} <= scopes:
+                    missing.append("verified market demand or company destination set")
+            if missing:
+                self.failed.append(qid)
+                self.asked[qid] = node["text"]
+                self.answers[qid] = ("This part could not be verified because required "
+                                     "trade evidence was unavailable.")
+                self.position += 1
+                continue
+            source = node.get("product_from")
+            if source and not getattr(self, "trade_products", {}).get(source):
+                self.failed.append(qid)
+                self.asked[qid] = node["text"]
+                self.answers[qid] = "The product-specific analysis could not be completed because the earlier product selection was not verified."
+                self.position += 1
+                continue
             question = self._prepare(node)
             self.asked[qid] = question
 
@@ -1361,35 +1367,14 @@ class FlowRun:
                         "question": question, "answer": "",
                         "answers": dict(self.answers)}
 
-            if outcome.get("hard_failure"):
+            if outcome.get("hard_failure") or not outcome.get("text"):
                 self.failed.append(qid)
-                blocked = dependants_of(self.flow, qid)
-                failure_text = (outcome.get("text") or "").strip()
-                if blocked:
-                    self.stopped_reason = failure_text or (
-                        "The trade-data step could not be completed, and the rest of your "
-                        "question depends on it, so I stopped there."
-                    )
-                    _log(f"{qid} trade failure and {blocked} depend on it — stopping")
-                    return self._stopped()
-                if failure_text:
-                    self._store_answer(qid, failure_text)
-                _log(f"{qid} trade failure, nothing depends on it — keeping the failure message")
-            elif outcome["text"]:
+                self.answers[qid] = (outcome.get("text") or
+                    "There was not enough trade evidence to answer this part.")
+                _log(f"{qid} unavailable; independent branches will continue")
+            else:
                 self._store_answer(qid, outcome["text"],
                                    raw_text=outcome.get("raw_text", ""))
-            else:
-                self.failed.append(qid)
-                blocked = dependants_of(self.flow, qid)
-                if blocked:
-                    self.stopped_reason = (
-                        f"Nothing came back for the first part, and the rest of "
-                        f"your question depends on it, so I stopped there."
-                    )
-                    _log(f"{qid} empty and {blocked} depend on it — stopping")
-                    return self._stopped()
-                _log(f"{qid} empty, nothing depends on it — carrying on")
-
             self.position += 1
 
         return self._done()
@@ -1401,6 +1386,25 @@ class FlowRun:
         deps = [d for d in node.get("depends_on", []) if d in self.answers]
         if not deps:
             return node["text"]
+        source = node.get("product_from")
+        product = (getattr(self, "trade_products", {}) or {}).get(source)
+        if product and str(node.get("route") or "").upper() == "TRADE":
+            from trade_decision.evidence_quality import bind_product
+            route = (node.get("trade_decision") or {}).get("execution_route") or "TEXT2SQL"
+            bound = bind_product({"query": node["text"], "trade_executor": route}, product)
+            node.update(bound_product=bound["bound_product"], hs_scope=bound["hs_scope"],
+                        shipment_query=bound["shipment_query"], resolved_query=bound["query"])
+            if node.get("evidence_scope") not in {"SYNTHESIS","NEW_MARKET_SYNTHESIS"}:
+                return bound["query"]
+        if node.get("evidence_scope") in {"SYNTHESIS", "NEW_MARKET_SYNTHESIS"}:
+            # Pass full unpolished evidence via the explicit dependency contract;
+            # avoid an LLM rewrite that can drop countries or invent exclusions.
+            node["dependency_answers"] = {
+                d: {**((getattr(self,"trade_parts",{}) or {}).get(d) or {}),
+                    "text": self._dependency_answer(d), "ok": d not in self.failed,
+                    "question": self.asked.get(d, "")} for d in deps
+            }
+            return node.get("resolved_query") if product else node["text"]
 
         dependency_parts = []
         for d in deps:
@@ -1507,9 +1511,46 @@ class FlowRun:
             # let the flow finish rather than looping.
             if result.get("needs_answer") and node["id"] not in self.clarified:
                 return {"text": "", "pending": False, "needs_answer": True}
+            if result.get("needs_answer"):
+                return {"text": "The trade scope could not be confirmed.",
+                        "pending": False, "needs_answer": False, "hard_failure": True}
 
             text = (result.get("text") or "").strip()
             raw_text = text
+            # Preserve structured product and footprint evidence for subsequent
+            # Flow Builder nodes as well as inner SPLIT tasks.
+            execution = result.get("trade_execution") or {}
+            parts = execution.get("parts") or {}
+            if execution.get("partial"):
+                if not hasattr(self,"partial_nodes"): self.partial_nodes = set()
+                self.partial_nodes.add(node["id"])
+            from trade_decision.evidence_quality import product_discovery, result_product
+            if not hasattr(self,"trade_products"): self.trade_products = {}
+            if not hasattr(self,"trade_parts"): self.trade_parts = {}
+            valid_parts = [p for p in parts.values() if isinstance(p,dict) and p.get("ok")]
+            if len(valid_parts) == 1:
+                self.trade_parts[node["id"]] = valid_parts[0]
+            if product_discovery(question):
+                products = [p.get("selected_product") or result_product(p) for p in valid_parts]
+                products = [p for p in products if p]
+                if len(products) == 1:
+                    self.trade_products[node["id"]] = products[0]
+            if node.get("evidence_scope") == "COMPANY_FOOTPRINT":
+                parts = (result.get("trade_execution") or {}).get("parts") or {}
+                traces = [p.get("data") for p in parts.values() if isinstance(p, dict)]
+                for trace in list(traces):
+                    if isinstance(trace, dict):
+                        traces.extend(m.get("data") for m in trace.get("messages", [])
+                                      if isinstance(m, dict))
+                footprint = next((t["company_destination_footprint"] for t in traces
+                                  if isinstance(t, dict) and t.get("company_destination_footprint")), None)
+                if not footprint or not result.get("ok"):
+                    return {"text": "I could not verify the complete list of your company's "
+                                    "current export destinations for these products.",
+                            "pending": False, "needs_answer": False, "hard_failure": True}
+                raw_text += "\n\nComplete observed destination list within the shipment coverage: " + ", ".join(footprint)
+                # Profile alone never verifies newness; this is an observed list,
+                # not a guarantee about markets missing from shipment coverage.
 
             # Trade Polisher: once per finished TRADE node, after the mini
             # connector. Failed results (ok=False) are left untouched so error
@@ -1555,7 +1596,8 @@ class FlowRun:
         for qid in self.queue:
             if qid in self.answers:
                 blocks.append(f"QUESTION: {self.asked.get(qid, '')}\n"
-                              f"ANSWER: {self.answers[qid]}")
+                              f"ANSWER: {self.answers[qid]}"
+                              + ("\nSTATUS: unavailable; do not infer missing evidence." if qid in self.failed else "\nSTATUS: some branches unavailable; retain valid portions, do not infer missing evidence." if qid in (getattr(self,"partial_nodes",set()) or set()) else ""))
             elif qid in self.failed:
                 blocks.append(f"QUESTION: {self.asked.get(qid, '')}\n"
                               f"ANSWER: (nothing came back)")
@@ -1583,17 +1625,21 @@ class FlowRun:
                 combined = _restore_dropped_terminal_r_from_sources(
                     combined, source_answers
                 )
-                return _finalize_user_visible_answer(combined, original_question)
+                final = _finalize_user_visible_answer(combined, original_question)
+                if "**Data coverage:**" not in final:
+                    # Restore available source coverage if the final LLM omitted it.
+                    source_final = _finalize_user_visible_answer(source_answers, original_question)
+                    if "**Data coverage:**" in source_final:
+                        final += "\n\n**Data coverage:**" + source_final.rsplit("**Data coverage:**",1)[1]
+                return final
         except Exception as exc:
             print("connector: combine failed:", type(exc).__name__, exc)
 
         # Fall back to the parts rather than losing the work. Even on fallback,
         # normalize only presentation artifacts; never rewrite the underlying facts.
-        fallback = "\n\n".join(
-            self.answers[qid]
-            for qid in self.queue
-            if qid in self.answers
-        )
+        fallback = "\n\n".join(dict.fromkeys(
+            self.answers[qid] for qid in self.queue if qid in self.answers
+        ))
         return _finalize_user_visible_answer(fallback, original_question)
 
     def _done(self) -> dict:

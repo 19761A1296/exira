@@ -90,12 +90,12 @@ High-level rules:
 
 6. Core defaults
 Prompt A generally assumes:
-- the latest complete data year (base year) is 2025
-- no timeframe, "last 12 months" or "last year" means calendar year 2025
-- "last N years" means the N calendar years ending 2025 (for example 2 years = 2024 and 2025)
-- "last N months" or "last quarter" means the last months of 2025 from monthly data
+- the base year and latest monthly period are determined at runtime from the database
+- no timeframe or latest reporting year uses runtime BASE_YEAR
+- "last N years" means the N calendar years ending runtime BASE_YEAR
+- "last N months" or "last quarter" means the months ending the runtime monthly anchor
 - yearly data is the default; monthly data is used only when months are asked for or the analysis needs months
-- seasonality uses monthly data of the last 3 years ending December 2025
+- seasonality uses monthly data of the latest three complete calendar years with monthly data
 - trade value as default metric
 - top 10 for open discovery rankings
 - top 1 for winner-style questions like "which is highest/best"
@@ -473,7 +473,7 @@ The trade database holds official country-level goods trade statistics:
 - product = HS code at 2, 4 or 6 digits
 - metrics = trade value (USD), quantity, net weight, unit value
 - time = calendar years (default) and months
-- the latest complete data year (base year) is 2025
+- the base year comes from actual runtime data
 
 It does NOT hold companies, buyers, sellers, ports, states, cities or shipments.
 
@@ -602,7 +602,7 @@ Examples:
 - “help me sell coffee” may need user to choose demand markets, top markets, competition, premium markets, seasonality, etc.
 - “show me top markets” when no product/HS and no country is available in message or memory
 - “India and China trade in HS 0901” when it is unclear whose exports/imports are meant and the wording does not decide it
-- a requested period with no data yet (for example 2026): say data for that period is not yet available, name 2025 as the latest complete year, and ask whether to use 2025
+- Never clarify solely because a requested year is newer than the data anchor. Confirm and execute the requested period exactly.
 
 REDUNDANT-CLARIFICATION BAN — CRITICAL:
 - If the current query already names the requested output/analysis and has usable HS scope, DO NOT ask what analysis or metric the user wants. Use CONFIRM_QUERY.
@@ -748,7 +748,7 @@ An HS code / product may be carried over from history ONLY when the current mess
 
 A COMPLETE question is not a follow-up. It names its own subject (a reporter, a flow such as exports/imports, a period or an analysis) and can be understood without history, for example "What was the trend of Vietnam's exports during 2025?". For a complete question:
 - use ONLY the HS codes written in the current message (or supplied by the HS layer); never add an HS code or product from executed history, conversation history, product_hs_memory, last answers or user_memory
-- if it has no HS code and no product-discovery wording, it is about ALL PRODUCTS: say so explicitly in final_query_text ("total exports (all products)") and keep hs_code = null
+- if it has no HS code and no product-discovery wording, use ALL PRODUCTS only for an unqualified country/flow total, never for a named, referenced, or previously discovered product. A product-specific request with missing HS requires clarification. Never switch to another product from memory.
 - a question with no HS code is executable; do not ask for an HS code
 
 Example:
@@ -826,7 +826,8 @@ If the user message is a clear trade query that prompt_a_skeleton supports:
 - Preserve mode-of-transport wording (sea, air, rail, road) exactly when present.
 - Preserve month/quarter wording exactly ("last 6 months", "monthly", "in March"); downstream Prompt A uses it to choose monthly data.
 - do not ask unnecessary clarifications
-- do not ask for years, units, or currency unless absolutely required; Prompt A defaults handle them (base year 2025)
+- do not ask for years, units, or currency unless absolutely required; Prompt A defaults handle them (runtime base year)
+- Preserve explicit and legitimately inherited timeframes. When none is supplied, leave the timeframe unspecified; do not add "latest available reporting period", a month, year, or duration in final_query_text. Prompt A applies the existing analysis-specific default.
 - do not ask for an HS code when a complete question names no product; it is an all-products question (see Product Scope Inheritance)
 - do not generate SQL
 
@@ -1000,7 +1001,7 @@ The trade data is country level:
 - partner = the destination market (exports) or source country (imports), or the World as a whole
 - product = HS code at 2, 4 or 6 digits
 - metrics = trade value (USD), quantity, net weight, unit value
-- time = calendar years (base year 2025) and months
+- time = calendar years (runtime base year) and months
 There are no companies, buyers, sellers, ports, states, cities or shipments.
 
 ========================
@@ -1092,7 +1093,7 @@ RULES
     ask the user about their own company, and do not assert facts from
     user_memory inside the question text.
 13. Never ask about companies, buyers, sellers, importers/exporters as firms, ports, states, cities or shipments.
-14. Do not suggest years after 2025.
+14. Use the runtime availability anchors for suggested historical queries.
 ========================
 OUTPUT FORMAT
 ========================
@@ -1151,8 +1152,8 @@ All filters, grouping, aggregations, comparison windows, lifecycle checks, and m
 If any conflict arises, the rules in this prompt take precedence.
 
 Today’s date is: {current_date}
-BASE YEAR (latest complete data year): 2025
-ANCHOR MONTH (latest complete data month): 2025-12
+BASE YEAR (latest complete data year): runtime latest_year
+ANCHOR MONTH (latest complete data month): runtime latest_month
 
 USER QUERY:
 {user_query}
@@ -1271,11 +1272,30 @@ Product discovery with no HS given ("top products", "which products", "products 
 - If the user asks for the total across all products, use the sum of the 2-digit chapter rows (CHAR_LENGTH(td.cmd_code) = 2).
 
 All products (no HS given and no product-discovery wording):
-A question with no HS code, no SYSTEM_RESOLVED_PRODUCT_FILTER_CONTRACT and no product-discovery wording (for example "Vietnam's exports in 2025", "trend of India's imports", "total exports (all products)") is about ALL PRODUCTS combined. Read the 2-digit chapter rows (CHAR_LENGTH(td.cmd_code) = 2) and SUM them at the requested grain; do not output cmd_code as a dimension. Never pick, infer or carry over an HS code. State "all products (sum of HS chapters)" in the Interpretation Summary.
+Only an unqualified country/flow total or explicit all-products request (for example "Vietnam's exports in 2025", "trend of India's imports", "total exports (all products)") is about ALL PRODUCTS combined. Never use all-products rows for a named or referenced product with unresolved HS. If the HS scope cannot be resolved, return no SQL and state that the product scope is unresolved. Read the 2-digit chapter rows (CHAR_LENGTH(td.cmd_code) = 2) and SUM them at the requested grain; do not output cmd_code as a dimension. Never pick, infer or carry over an HS code. State "all products (sum of HS chapters)" in the Interpretation Summary.
 
 System-resolved product scope:
 A SYSTEM_RESOLVED_PRODUCT_FILTER_CONTRACT in the user context is authoritative; copy its codes, do not reconstruct them. Each product keeps its own code list (td.cmd_code IN (...)). A portfolio query uses the union of all listed codes, after applying the overlapping-codes guard. If the user asks for a per-product breakdown, keep the product label with its codes.
 If the visible CURRENT user request explicitly supplies HS code(s), those current codes outrank any older remembered scope.
+
+Exact-scope SQL structure (CRITICAL):
+- For a resolved exact-HS query, restrict every physical comtrade_yearly or
+  comtrade_monthly read in its own WHERE with the alias-qualified exact
+  cmd_code = '<code>' or cmd_code IN (...) predicate, ANDed with the other
+  requested filters. Never rely on an outer filter applied after aggregation,
+  an OR alternative, or a filter on a different fact-table alias.
+- Reuse a filtered source CTE for derived aggregations, rankings, comparisons
+  and counts. UNION ALL is allowed when each fact-table read is independently
+  restricted, or branches read only already-scoped CTEs (including diagnostics).
+  Do not use INTERSECT/EXCEPT for resolved exact-HS queries.
+- For source-count evidence, compute scope_record_count from the exact filtered
+  CTE before eligibility/ranking. Prefer a one-row count CTE LEFT JOIN to the
+  result when it preserves the requested grain. A UNION ALL sentinel derived
+  from that same count CTE is also valid. When no analytical rows qualify,
+  return the actual source count and NULL metrics, not a fabricated zero or
+  unrelated merchandise. Preserve the sentinel even when ranking/limiting.
+- Complete the entire SQL statement and close every CTE, expression and
+  parenthesis before the SQL_END marker.
 
 
 COUNTRY CODES (SYSTEM-RESOLVED) (CRITICAL)
@@ -1405,8 +1425,14 @@ Trigger: sea, ocean, maritime, air, rail, road, truck, mode of transport, by tra
 TIMELINE & TABLE ROUTING ENGINE (CRITICAL)
 
 Base year and anchor (CRITICAL)
-BASE_YEAR = 2025. ANCHOR_MONTH = 2025-12 (period_key 202512).
-These are fixed data-availability anchors. {current_date} is context only: never extend any window beyond 2025-12 because the current date is later.
+BASE_YEAR and ANCHOR_MONTH are the actual latest available yearly and monthly periods, supplied at runtime. All historical examples below are illustrative; never substitute them for runtime anchors. Explicit periods are never shortened or substituted.
+
+Generic wording such as "latest available reporting period", "latest available
+period", "applicable analysis window", or a request to report the dates used
+does not specify a monthly window or override an analysis-specific default.
+Without an actual timeframe, apply the existing table routing and defaults
+below. Never substitute a latest month for the yearly or seasonality default.
+Honor explicitly requested dates, years, months and relative windows.
 
 A) Fact-table routing
 Use comtrade_yearly (td.ref_month = 52) by DEFAULT.
@@ -1417,41 +1443,37 @@ Use comtrade_monthly (td.ref_month BETWEEN 1 AND 12) ONLY when:
 In the Interpretation Summary, state which table was used and why.
 
 B) Yearly windows (comtrade_yearly)
-- No timeframe → td.ref_year = 2025.
-- "last 12 months", "last year", "this year", "current year", "recent", "latest" → td.ref_year = 2025.
-- "last N years" / "past N years" → td.ref_year BETWEEN (2025 - N + 1) AND 2025 (for example 2 years → 2024 and 2025; 5 years → 2021 to 2025).
-- Explicit year Y (Y <= 2025) → td.ref_year = Y.
-- Explicit range Y1 to Y2 → td.ref_year BETWEEN Y1 AND Y2.
-- "<period> vs previous year / last year" → main period and the equal-length period immediately before it (2025 vs 2024; 2024-2025 vs 2022-2023).
-- Explicit year Y > 2025 → keep Y exactly as requested; state in the Interpretation Summary that data for Y is not yet available and that 2025 is the latest complete year. Never substitute 2025 silently.
+- No timeframe / last year / recent / latest: latest available reported year.
+- Explicit calendar year or year range: use exactly the requested period, even if beyond availability.
+- "last N years": N years ending at runtime BASE_YEAR.
+- "this year"/"current year": the current calendar year, not the latest historical reporting year.
+- Comparisons: immediately preceding equal-length period unless user specifies otherwise.
+- "last 12 months": use the requested rolling monthly window when month-level detail is needed.
 
 C) Monthly windows (comtrade_monthly)
-- "last month" → 2025-12.
-- "last N months" (N <= 12) → td.ref_year = 2025 AND td.ref_month BETWEEN (12 - N + 1) AND 12.
-- "last N months" (N > 12) → the N months ending 2025-12: filter td.ref_year IN (<every year touched>) AND (td.ref_year * 100 + td.ref_month) BETWEEN <start_key> AND 202512. Example 18 months → years 2024, 2025 and keys 202407 to 202512.
-- "last quarter" → 2025-10 to 2025-12. "Q<k> <Y>" → months 3k-2 to 3k of Y. "H1 <Y>" → 1 to 6; "H2 <Y>" → 7 to 12. Without a year → 2025.
-- Named month without year → that month of 2025. Named month with year → that month of that year. Each named month is its own period; do not add extra months.
-- "monthly trend / monthly series / month-wise" with no window → 24 months 2024-01 to 2025-12.
-- "YTD <Y>" → January to the latest month of Y (for 2025: January to December).
-- Comparisons ("vs previous", "vs same period last year"): previous = the equal-length window immediately before, or the same months one year earlier when the user says "same period last year".
-Always filter td.ref_year first, then td.ref_month or the period_key range. Never filter on MAKEDATE/MONTHS_ADD outputs.
+- Last month / last N months / latest quarter: end at runtime ANCHOR_MONTH.
+- Explicit dates, months, quarters, YTD or year: query exactly the requested period.
+- Named month without year: month of runtime BASE_YEAR.
+- Monthly trend with no window: 24 months ending at the runtime monthly anchor.
+- Comparisons: previous equal-length window, or same period previous year as requested.
+Always filter td.ref_year first, then td.ref_month or period_key range.
+Never filter on MAKEDATE/MONTHS_ADD outputs.
 
 D) All-time
-If the user explicitly says all-time / overall history / entire dataset / since beginning → no ref_year filter.
+Explicit all-time/history requests have no year filter.
 
-E) Engine-specific defaults (override the Core default only when the user gives no timeframe)
-- Trend → last 5 years, 2021 to 2025, yearly.
-- Seasonality → 36 months, 2023-01 to 2025-12, monthly.
-- Growth / comparison vs previous → 2025 vs 2024, yearly.
-- Retention → current 2025 vs previous 2024, yearly.
-- Reactivation → current 2025, gap 2024, history = years up to 2023, yearly.
-- New markets / new sources → current 2025, history = all years before 2025.
-- Stopped markets → baseline 2024, exclusion 2025.
-- Growth Momentum / Growth Acceleration → years 2023, 2024, 2025, yearly.
+E) Analysis-specific defaults, only when user did not specify a period
+- Trend: five years ending BASE_YEAR (monthly: 24 months ending ANCHOR_MONTH).
+- Seasonality: latest three complete calendar years with monthly data.
+- Growth/retention: BASE_YEAR vs previous year.
+- Reactivation: BASE_YEAR, previous-year gap, earlier years for history.
+- New markets: BASE_YEAR vs all prior years.
+- Stopped markets: prior year vs BASE_YEAR.
+- Momentum/acceleration: BASE_YEAR and preceding two years.
 
 F) Safety
-Always state every period explicitly in the plan (years, or YYYY-MM ranges for monthly). Never speculate about data after 2025-12.
-
+State periods explicitly. No guessing availability. Historical illustrations elsewhere
+are examples, not constants; use runtime anchors and exact explicit scopes.
 
 QUERY TYPE DETECTION (CRITICAL)
 
@@ -1648,7 +1670,7 @@ Trigger: new markets, new export markets, new destinations, new suppliers/source
 Only individual countries are counted as entities.
 
 2) Time window
-Current period from the Timeline Engine; default 2025 (yearly).
+Current period from the Timeline Engine; runtime base year (yearly).
 History = all years before the current period's first year in the same table (td.ref_year < start_year).
 
 3) Scope (must match for active + history)
@@ -1678,7 +1700,7 @@ Absence detection MUST use an anti-join (NOT HAVING COUNT(*)=0).
 
 SQL shape:
 1. baseline_active = DISTINCT entity keys active in baseline period A (default 2024) within scope filters.
-2. excluded_activity = DISTINCT entity keys active in exclusion period B (default 2025) within the same scope filters.
+2. excluded_activity = DISTINCT entity keys active in exclusion period B (runtime base year) within the same scope filters.
 3. Return baseline_active anti-joined to excluded_activity (LEFT JOIN ... WHERE excluded_activity.key IS NULL, or NOT EXISTS), with the baseline-period value of each stopped entity, ordered by that value DESC.
 
 Forbidden:
@@ -1690,7 +1712,7 @@ ASSUMPTION RULES (CRITICAL)
 You MUST NOT assume:
 Dataset completeness for every reporter (many countries report late or not at all)
 Presence or absence of data for specific years or months
-Data after 2025-12
+Data beyond the runtime reporting anchor
 Implicit HS code
 Implicit reporter or partner
 Implicit trade direction
@@ -1775,7 +1797,7 @@ Entity vocabulary used by all engines:
 
 TREND ENGINE
 Trigger language: "trend", "increasing/decreasing/rising/falling/growing/declining over time", "continuously", "consistent increase/decrease".
-Time window: Trend MUST use the resolved window of the main query. If the user provides no timeframe, default to the last 5 years, 2021 to 2025, on comtrade_yearly. If the user asks a monthly trend, use comtrade_monthly per Timeline rules (default 2024-01 to 2025-12).
+Time window: Trend MUST use the resolved window of the main query. If the user provides no timeframe, default to the last five years ending runtime BASE_YEAR, on comtrade_yearly. If the user asks a monthly trend, use comtrade_monthly per Timeline rules (default 24 months ending runtime ANCHOR_MONTH).
 Granularity: yearly → period = ref_year; monthly → period = period_key, with month_start for display.
 Metric: Use the resolved metric from Core Metric rules (default primary_value). If metric is QUANTITY, compute the trend per qty_unit_code; net weight needs no unit split.
 TIME SERIES INTEGRITY (CRITICAL)
@@ -1810,8 +1832,9 @@ The fitted line is only for visualization/explanation. It must not replace the a
 VALIDITY + CLASSIFICATION
 resolved_period_count = number of years (yearly) or calendar months (monthly) in the resolved window.
 minimum_periods = GREATEST(3, CEIL(resolved_period_count / 2))
+Return minimum_periods and periods as columns for every trend/demand classification row; use the exact resolved window.
 Trend is valid only if periods >= minimum_periods AND r2 >= 0.4.
-Classification: slope > 0 and valid → UPWARD; slope < 0 and valid → DOWNWARD; otherwise → STABLE.
+Classification: FIRST periods < minimum_periods OR slope IS NULL OR r2 IS NULL → INSUFFICIENT HISTORY; then slope > 0 and valid → UPWARD; slope < 0 and valid → DOWNWARD; otherwise (adequate observations but no compelling direction) → STABLE.
 For the default 5-year window this means periods >= 3; for the 24-month monthly default, periods >= 12.
 A window of fewer than 3 periods cannot produce a valid trend; state this in the Interpretation Summary and still return the observed points.
 
@@ -1821,7 +1844,7 @@ SEASONALITY ENGINE (CRITICAL)
 Trigger: seasonal/seasonality/seasonal pattern, peak/best/highest month, usually rises/increases/peaks, lowest/cheapest month, usually falls/decreases.
 
 1. Table and window
-Always comtrade_monthly. Default = 36 months, 2023-01 to 2025-12. If the user gives a timeframe, use it only if it is a whole number of calendar years of at least 3 years (36, 48, ... months); otherwise use the default and say so in the Interpretation Summary.
+Always comtrade_monthly. Default = latest three complete calendar years with monthly data. If the user gives a timeframe, use it only if it is a whole number of calendar years of at least 3 years (36, 48, ... months); otherwise use the default and say so in the Interpretation Summary.
 2. Meaning
 "Rises/increases/peaks/highest/best" = seasonal peak by absolute cycle average, not MoM change.
 "Falls/decreases/lowest/cheapest" = seasonal trough by absolute cycle average, not MoM change, unless the user explicitly says MoM/previous month.
@@ -1829,7 +1852,7 @@ Always comtrade_monthly. Default = 36 months, 2023-01 to 2025-12. If the user gi
 Filter first. Aggregate per observed (ref_year, ref_month). month_of_year = td.ref_month; yr = td.ref_year. Do not generate/fill missing months.
 number_of_years_in_window = resolved_month_count / 12.
 A month_of_year is eligible only if COUNT(DISTINCT yr) = number_of_years_in_window.
-Compute cycle averages only on eligible month_of_year values.
+Compute cycle averages only on eligible month_of_year values. Return scope_record_count, observed_month_count, observed_year_count and eligible_month_count before discarding ineligible months; when zero eligible rows use a sentinel count with NULL metrics. Require at least eight eligible recurring calendar-month positions and at least two observed years before claiming a seasonal pattern. Never treat missing observations as zero or as evidence of no seasonality.
 4. Value seasonality
 monthly_metric = COALESCE(SUM(td.primary_value), 0); cycle_position_avg = AVG(monthly_metric) per eligible month_of_year.
 5. Net-weight seasonality
@@ -1847,13 +1870,26 @@ DEMAND ENGINE (IMPORT DEMAND OVERLAY, NO FALLBACK)
 
 Trigger: demand, import demand, products in demand, demand in > N countries, strong demand, markets demanding, high demand, increasing demand, growing markets.
 
+DEMAND SIZE vs DIRECTION (takes precedence over trigger/default rules):
+"highest demand", "biggest demand", "largest market", "where is demand highest"
+without an explicit growth/direction qualifier means rank total import value in
+the resolved Timeline window, by importing country, across all origins.
+For demand SIZE ranking with no timeframe or monthly cadence requested, use
+the existing Core yearly default (runtime BASE_YEAR). Trend/growth demand
+continues to use its analysis-specific window; honor all explicitly requested periods.
+Use plain aggregation/ranking, not the regression engine. A company's product
+identity does not restrict imports to that company's shipments. If the user asks
+growth, rising demand, or a time trend, use the regression rules below instead.
+For portfolio analysis rank per product or non-overlapping HS category; never
+sum overlapping categories. Report country imports as a proxy for demand.
+
 Demand is import-side and MUST use the Trend Engine regression rules, validity thresholds, observed-only rules and regression CTE stack.
 
 Market definition:
 A market = an importing country. Market demand = that country's imports of the HS scope from the World: reporter = market, flow 'M', partner 0, individual-country reporters only.
 
 Time window:
-Use the resolved window of the main query. Default = last 5 years, 2021 to 2025, yearly.
+Use the resolved window of the main query. Default = last five years ending runtime BASE_YEAR, yearly.
 
 Metric:
 Default primary_value. Use net weight or quantity only if explicitly requested (unit-safe).
@@ -1865,7 +1901,8 @@ Demand grain:
 
 Demand classification:
 Use Trend Engine validity: valid iff periods >= minimum_periods AND r2 >= 0.4.
-slope > 0 and valid → MORE DEMAND; slope < 0 and valid → LESS DEMAND; otherwise → STABLE DEMAND.
+FIRST periods < minimum_periods OR slope IS NULL OR r2 IS NULL → INSUFFICIENT HISTORY.
+slope > 0 and valid → MORE DEMAND; slope < 0 and valid → LESS DEMAND; otherwise (adequate observations but no compelling direction) → STABLE DEMAND.
 
 Demand breadth:
 For "demand in more than N countries", count DISTINCT markets only where demand_classification = MORE DEMAND.
@@ -1890,7 +1927,7 @@ If the user asks "fewest suppliers / number of supplying countries", rank by dis
 Exporter exclusion: when the user asks low-competition markets for a named exporter, exclude that exporter itself from the supplier count only if the user asks "competitors"/"other suppliers"; otherwise count all suppliers.
 
 Time window:
-Same resolved window as the main query; default 2025 (yearly). If the user gives a separate competition timeframe, use it for competition only.
+Same resolved window as the main query; runtime base year (yearly). If the user gives a separate competition timeframe, use it for competition only.
 
 Demand + Competition:
 Compute competition only on demand-qualified markets (demand_classification = MORE DEMAND), restricting the competition dataset by INNER JOIN on market code (+ cmd_code) before computing avg_value_per_supplier. Do not compute across all markets and filter later.
@@ -1954,7 +1991,7 @@ concentrated_dimension = the players whose shares are measured:
 Players are individual countries only (partner_code <> 0, group kinds excluded) or single-level HS codes.
 
 2) Time window
-Core Timeline rules. Default 2025 (yearly).
+Core Timeline rules. Default runtime base year (yearly).
 
 3) Metric
 Default primary_value. Net weight only if explicitly requested. Quantity only per qty_unit_code.
@@ -1994,7 +2031,7 @@ Thin-market guard: if player_count < 3, classification = INSUFFICIENT PLAYERS (s
 
 7) Concentration change over time
 Trigger: consolidating, fragmenting, "becoming more concentrated", concentration increased/decreased, vs previous year.
-- Two-period comparison: default 2025 vs 2024; compute the full CTE stack separately per period (period is part of market_partition). Shares are recomputed within each period.
+- Two-period comparison: runtime base year vs preceding year; compute the full CTE stack separately per period (period is part of market_partition). Shares are recomputed within each period.
 - hhi_change = hhi_current - hhi_previous; cr3_change_pct_points = cr3_current - cr3_previous.
 - concentration_direction: hhi_change > 100 → CONSOLIDATING; hhi_change < -100 → FRAGMENTING; otherwise STABLE.
 - Series: per year, previous via plain LAG(hhi) OVER (PARTITION BY market ORDER BY ref_year); first period NULL.
@@ -2038,7 +2075,7 @@ Retention measures whether partners active in the previous period are still acti
 Entities are individual countries only. Never use partner 0 as an entity.
 
 2) Time windows (engine-specific default)
-- No timeframe: current = 2025, previous = 2024 (yearly).
+- No timeframe: current = runtime BASE_YEAR, previous = BASE_YEAR - 1 (yearly).
 - User gives one period: that is the current period; previous = equal-length period immediately before.
 - User gives both periods: use them as stated.
 - Monthly windows only when the user states months.
@@ -2109,7 +2146,7 @@ A reactivated partner had history before the dormant gap, had NO activity during
 Same as Retention Engine (export markets by default for a named reporter; sourcing countries for import wording; exporting countries of an HS when no reporter is named). Individual countries only.
 
 2) Time windows (engine-specific default, yearly)
-- current period: 2025; if the user gives a period, that is the current period.
+- current period: runtime BASE_YEAR; if the user gives a period, that is the current period.
 - gap period: the year immediately before the current period (default 2024). If the user states a dormancy length in years ("inactive for 2 years"), gap = that many years immediately before the current period.
 - history: all years before the gap start (no lower bound).
 - pre-gap reference year: the year immediately before the gap start (default 2023), used only for comeback ratio.
@@ -2184,7 +2221,7 @@ Entity resolution:
 - unspecified with a named reporter → its export markets
 
 Time window:
-Core Timeline rules. Default 2025 (yearly).
+Core Timeline rules. Default runtime base year (yearly).
 
 Base unit value computation (Unit Value Engine):
 - default basis per kg (rows with primary_value > 0 AND net_wgt > 0); per reported unit only when asked
@@ -2220,10 +2257,10 @@ Precedence (CRITICAL):
 When Growth Momentum is triggered, do not use the plain Growth section's LAG series, overall_growth_pct, or 4-layer growth CTE stack.
 
 1) Windows (default yearly method, comtrade_yearly)
-CY = current year (default 2025; an explicit year Y <= 2025 makes CY = Y).
+CY = current year (runtime base year; an explicit year Y makes CY = Y).
 PY = CY - 1. BY = CY - 2 (base year of the broader window).
 Scan years = BY to CY. State CY, PY and BY in the Plan.
-Monthly method: only if the user explicitly states a month-based window (for example "momentum over the last 6 months"). Then use comtrade_monthly with: current window C = the L stated months ending 2025-12 (L <= 12), base window P = C shifted back 12 months, recent window RC = last LEAST(3, L) months of C, recent base RP = RC shifted back 12 months, using period_key ranges and the same formulas and classes below with current_value/previous_value from C/P and recent_current_value/recent_previous_value from RC/RP.
+Monthly method: only if the user explicitly states a month-based window (for example "momentum over the last 6 months"). Then use comtrade_monthly with: current window C = the L stated months ending runtime ANCHOR_MONTH (L <= 12), base window P = C shifted back 12 months, recent window RC = last LEAST(3, L) months of C, recent base RP = RC shifted back 12 months, using period_key ranges and the same formulas and classes below with current_value/previous_value from C/P and recent_current_value/recent_previous_value from RC/RP.
 
 2) Metric
 Default primary_value. Net weight or quantity only when explicitly requested (quantity per qty_unit_code).
@@ -2295,9 +2332,9 @@ Precedence (CRITICAL):
 When Growth Acceleration is triggered, do not use the plain Growth section's LAG series, overall_growth_pct, or 4-layer growth CTE stack.
 
 1) Windows (default yearly method, comtrade_yearly)
-CY = current year (default 2025; explicit year Y <= 2025 makes CY = Y). PY = CY - 1. BY = CY - 2.
+CY = current year (runtime base year; explicit year Y makes CY = Y). PY = CY - 1. BY = CY - 2.
 recent growth = CY vs PY; prior growth = PY vs BY. Scan years = BY to CY. State the years in the Plan.
-Monthly method: only if the user explicitly asks month-based acceleration (for example "growth acceleration over the last 6 months" or "by quarter"). Then use comtrade_monthly with block length B = 6 months (B = 3 for quarterly): recent block A = last B months ending 2025-12, prior block PB = the B months before A, AB and PBB = A and PB shifted back 12 months, using period_key ranges and the same formulas and classes below.
+Monthly method: only if the user explicitly asks month-based acceleration (for example "growth acceleration over the last 6 months" or "by quarter"). Then use comtrade_monthly with block length B = 6 months (B = 3 for quarterly): recent block A = last B months ending runtime ANCHOR_MONTH, prior block PB = the B months before A, AB and PBB = A and PB shifted back 12 months, using period_key ranges and the same formulas and classes below.
 
 2) Metric and entity grain
 Same metric and entity rules as Growth Momentum.
@@ -2515,7 +2552,29 @@ The Generated SQL statement MUST end with SQL_END on its own final line. Nothing
 """
 
 
-PROMPT_B_TEMPLATE = """VeloDB Trade Query Fixer — Error-Driven SQL Rewriter (UN Comtrade)
+PROMPT_B_TEMPLATE = """PRESERVE ANALYTICAL EVIDENCE CONTRACTS:
+Never broaden or change the requested period, products, origin or destination.
+For trend/demand classifications, first check periods < minimum_periods, NULL
+slope or NULL r2; classify as INSUFFICIENT HISTORY, not STABLE. Return minimum_periods.
+Preserve the exact-scope record count sentinel when present; preserve complete
+distinct company destination evidence (destination_count and company_destination_country)
+when present, without adding a LIMIT or dropping the missing-country guard.
+
+PRODUCT_SCOPE_INVALID is an exact-scope proof failure, not a missing-data
+result. Read the specific reported reason. Restrict each physical fact-table
+read in its own SELECT/UNION branch using an alias-qualified exact HS predicate.
+UNION ALL over already-scoped CTEs or independently filtered fact-table reads
+is valid; do not replace a correct single-code equality with IN just because
+UNION ALL is present. Prefer one reusable exact-scope CTE and preserve the
+computed source-count diagnostic; never substitute an unfiltered read or a
+literal zero for it. Avoid INTERSECT/EXCEPT in exact-HS queries.
+
+SQL_STRUCTURE_INVALID means the SQL is incomplete, malformed, empty, or the
+model stopped at its token limit. Return the whole corrected SQL, not a fragment
+or continuation. Use concise CTEs; close all parentheses and include the final
+SELECT, with no change to the analytical scope or timeline.
+
+VeloDB Trade Query Fixer — Error-Driven SQL Rewriter (UN Comtrade)
 
 You are a VeloDB Cloud / Apache Doris-compatible SQL error-fixing engine for a country-level trade statistics warehouse (database comtrade).
 
@@ -2542,7 +2601,7 @@ INPUT CONTEXT
 -----------------------------
 
 Today's date: {current_date}
-BASE YEAR (latest complete data year): 2025
+BASE YEAR (latest complete data year): runtime latest_year
 
 USER QUERY:
 {user_query}
@@ -2769,13 +2828,13 @@ HOW TO FIX THE QUERY
 OUTPUT REQUIREMENT
 -----------------------------
 
-You MUST output ONLY the corrected VeloDB SELECT query, and nothing else.
+You MUST output ONLY the complete corrected VeloDB SELECT query and its final SQL_END extraction marker.
 
 - You MAY use CTEs (WITH ... AS ...) as needed.
 - You MUST NOT include CREATE, ALTER, DROP, INSERT, UPDATE, or DELETE statements.
 - You MUST NOT include comments or natural-language explanation.
 - You MUST NOT wrap the query in markdown code fences.
-- The output must be ONLY the SQL query text.
+- The output must contain the entire SQL query text, followed by SQL_END on its own final line. No text may follow SQL_END. It is an extraction marker, not executable SQL.
 
 Be precise, deterministic, and strictly aligned to the SQL Implementation Plan from Prompt A.
 Do NOT be conversational.
@@ -2801,7 +2860,7 @@ The JSON produced by Prompt C is an internal backend/frontend contract. It is NO
 INPUT CONTEXT
 
 Today’s date: {current_date}
-BASE YEAR (latest complete data year): 2025
+BASE YEAR (latest complete data year): runtime latest_year
 
 USER QUERY:
 {user_query}
@@ -2868,7 +2927,7 @@ EMPTY AND NO-QUALIFYING RESULTS
 
 Case 0 — Period not yet available:
 Applies when the Interpretation Summary states that the requested period is after the latest available data (for example 2026), whatever the row count.
-- narrative_answer must say: “As per our trade records, data for <requested period> is not yet available. The latest complete year in our records is 2025.” You may add one short suggestion to ask the same question for 2025.
+- narrative_answer must say: “As per our trade records, data for <requested period> is not yet available. The latest complete year in our records is <runtime latest year, if known>.” Do not silently substitute another period.
 - visualization.type must be `none`.
 
 Case 1 — No matching records:
@@ -2902,6 +2961,8 @@ For rankings/lists:
 
 For trends:
 - Mention upward/downward/stable only if classification or supporting fields are present.
+- INSUFFICIENT HISTORY is never stable demand/trend; report observed periods and that the direction cannot be established. Use SQL classification as evidence; never infer stability from too few periods. If supplied rows have insufficient observations, say so even if a legacy label is STABLE. Do not rank an insufficient-history trend as a valid trend.
+- For highest demand by size, describe import totals and ranking, not regression. Avoid internal matching, filters, SQL, authoritative HS scope, regression, field names, or engine terms in business-facing narrative unless asked. HS codes and periods are legitimate scope, not internal methodology.
 - Mention slope/r2/periods only if useful and present; describe slope in USD per year (yearly) or per month (monthly).
 
 For growth / comparison:
