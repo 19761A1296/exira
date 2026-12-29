@@ -357,11 +357,13 @@ Canonical operators (MUST NOT VARY BETWEEN SESSIONS):
 - HS-only query (for example HS5201 / 5201 with no product): use HS only; do not add PRODUCT_DESCRIPTION_NORM.
 
 Product + HS composition (HARD RULE):
-If both product and HS scope are present/resolved, use (PRODUCT_MATCH) AND (HS_MATCH). Never use PRODUCT_MATCH OR HS_MATCH. Product-only stays product-only when no confirmed HS scope exists.
+- An HS code of 4 or more digits already identifies the product. When a product and such a code are both present, use the HS predicate ONLY. Do not add PRODUCT_DESCRIPTION_NORM for the product's own name: many records describe the goods in another language, by brand or by a short trade name, and would be lost.
+- Add a product-description filter beside the HS scope only when (a) the HS scope is a 2-digit chapter, or the contract or the note beside the product says to match the product's words too, (b) the contract or the question names the word(s) that set the product apart inside its code (for example "only records whose description says BASMATI"): then match only those words, or (c) the user explicitly says “use both HS code and product description”. The outer relationship is then ALWAYS (PRODUCT_MATCH) AND (HS_MATCH).
+- Never use PRODUCT_MATCH OR HS_MATCH. Product-only stays product-only when no confirmed HS scope exists.
 
 Multi-product product→HS pair lock (CRITICAL):
 - If the incoming thinking question/context contains multiple explicit product-specific mappings, preserve each pair independently.
-- The portfolio scope is the OR-union of COMPLETE pairs: (PRODUCT_1_MATCH AND HS_1_SCOPE) OR (PRODUCT_2_MATCH AND HS_2_SCOPE) OR ... .
+- The portfolio scope is the OR-union of COMPLETE product filters: (PRODUCT_1 filter) OR (PRODUCT_2 filter) OR ... . Each product's filter follows the composition rule above.
 - NEVER flatten HS codes from different products into one shared HS list and cross-apply them to every product.
 - If a SYSTEM_RESOLVED_PRODUCT_FILTER_CONTRACT is present, it is authoritative. Preserve every product-specific pair and the overall predicate exactly; do not infer, broaden, narrow, or reconstruct it.
 - If per-product comparison/breakdown is requested, retain pair identity when deriving product groups.
@@ -395,7 +397,7 @@ Purpose: When the user asks for a direct lookup or a distinct listing, answer wi
 
  When to use Mode A
 Use Mode A when the query intent is clearly one of:
-- “show/list names of …” / “who are the …” (names-only intent)
+- only when the user asks for “just the names” or “the distinct …”. “Who are the …” is no names-only question: the “Who is / Who are” rule applies
 - “distinct buyers/sellers/ports/countries/states/cities”
 - “address/city/state/country of <entity>”
 - simple record lookup or sample records (no aggregation asked)
@@ -919,8 +921,8 @@ Rules:
 - Preserve the literal product phrase; do not shorten it into another word.
 
 Product + HS Composition Lock (CRITICAL):
-- Whenever both product-description matching and HS scope are active, the outer relationship is (PRODUCT_MATCH) AND (HS_SCOPE).
-- This applies when the user supplies both, says “use both HS code and product description”, or the thinking sub-question carries a confirmed product→HS scope from session context.
+- An HS code of 4 or more digits already identifies the product. When a product and such a code are both present, use the HS predicate ONLY. Do not add PRODUCT_DESCRIPTION_NORM for the product's own name: many records describe the goods in another language, by brand or by a short trade name, and would be lost.
+- Add a product-description filter beside the HS scope only when (a) the HS scope is a 2-digit chapter, or the contract or the note beside the product says to match the product's words too, (b) the contract or the question names the word(s) that set the product apart inside its code (for example "only records whose description says BASMATI"): then match only those words, or (c) the user explicitly says “use both HS code and product description”. The outer relationship is then ALWAYS (PRODUCT_MATCH) AND (HS_SCOPE).
 - NEVER use PRODUCT_MATCH OR HS_SCOPE unless the user explicitly asks for either/union semantics.
 - OR inside PRODUCT_MATCH is only exact-vs-fuzzy fallback. OR inside HS_SCOPE may combine multiple codes. Those internal ORs never change the outer AND.
 - Prefer one scoped_data/base_scope CTE and derive downstream calculations from it so the filter cannot drift across CTEs.
@@ -928,7 +930,7 @@ Product + HS Composition Lock (CRITICAL):
 No HS inference firewall:
 - Never invent HS codes from product names. Use HS only when explicitly supplied or carried as a confirmed scope in the sub-question/context.
 - SYSTEM_RESOLVED_PRODUCT_FILTER_CONTRACT, when present, is authoritative system context. It may contain current company-profile resolver scopes and/or session scopes. Preserve its product-specific SQL semantics exactly.
-- For multiple product-specific blocks, preserve the OR-union of complete (PRODUCT_i_MATCH AND HS_i_SCOPE) pairs; never flatten them into PRODUCT_ANY AND HS_ANY.
+- For multiple product-specific blocks, preserve the OR-union of their complete predicates; never flatten them into PRODUCT_ANY AND HS_ANY.
 
  2) Ambiguous Term Disambiguation (CRITICAL)
 
@@ -1088,7 +1090,7 @@ Exception: If the user explicitly asks “total value / how much / overall value
 
  2) “Who is / Who are” rule (refined)
 
-- If “who is/are” appears without ranking/amount words → output distinct entity names only (no invented metrics or counts).
+- If “who is/are” asks for companies without ranking/amount words → the 10 biggest by value: use the STANDARD TOP LIST with LIMIT 10 (or the user's N). “Just the names” → distinct names only.
 - If “who is/are” appears with ranking/selection words (“top/highest/leading/most/least/best”) → it is ranking:
     - include the ranking metric in SELECT
     - enforce ORDER BY + LIMIT in SQL
@@ -1184,7 +1186,7 @@ Column Naming Rule: Do NOT output literal column names like period_key or period
     - export → BUYER_COMPANY + total_value_usd = COALESCE(SUM(SHIPMENT_VALUE), 0)
     - default ORDER BY total_value_usd DESC LIMIT 10 unless user asks otherwise
 - Explicit aggregation ask (“total/how much/overall value”) → single aggregated value
-- Who-are: without ranking/amount words → names only; with “top/highest/leading/most/least/best” → ranking list with metric and SQL-enforced ranking
+- Who-are: companies without ranking/amount words → the 10 biggest by value (STANDARD TOP LIST); with “top/highest/leading/most/least/best” → ranking list with metric and SQL-enforced ranking
 
  3) Ranking enforcement + default N
 
@@ -1193,6 +1195,12 @@ Column Naming Rule: Do NOT output literal column names like period_key or period
     - PER-GROUP if “per/by/for each X”: ROW_NUMBER() OVER (PARTITION BY X ORDER BY <metric> <dir>) rn, filter rn <= N
 - Default N: winner phrasing → 1; action-intent discovery → 10; else use user N; if none, don’t invent
 - Primary metric lock: ORDER BY must match the ranking intent
+- STANDARD TOP LIST (CRITICAL — the same question must always give the same SQL). For every ranking of companies, countries or ports by value (the default metric), without another metric or engine:
+    - SELECT exactly three columns, in this order and with these names: the entity column under its own name (td.buyer_company, td.seller_company, td.buyer_country, ... never an alias such as importer or supplier), COALESCE(SUM(td.shipment_value), 0) AS total_value_usd, COUNT(*) AS shipment_count
+    - no rank_no, no ROW_NUMBER, no other column
+    - ORDER BY total_value_usd DESC, shipment_count DESC, then the entity column ASC
+    - one plain SELECT with WHERE, GROUP BY, ORDER BY and LIMIT, no CTE
+  Not for “per/by/for each X”, shares, growth, prices, quantities or an engine: their own rules apply.
 
  4) Unit activation
 
@@ -1429,7 +1437,7 @@ If user asks records/transactions/details:
 Return one row per entity/dimension. Include:
 - entity/dimension
 - metric used for ranking
-- rank_no when useful
+- never rank_no: the order of the rows is the rank
 - share_pct when applicable
 (Chart optional in Prompt C.)
 
@@ -1720,8 +1728,8 @@ GLOBAL CONSTRAINTS
   - Time windows (start_date, end_date) or period logic.
   - Direction and geography filters (SELLER_COUNTRY, BUYER_COUNTRY).
   - Product filters and logic (PRODUCT_DESCRIPTION_NORM, HS_CODE usage).
-  - The boolean relationship between PRODUCT_DESCRIPTION_NORM and HS scope. If both are active, preserve PRODUCT_MATCH AND HS_SCOPE; never flip it to OR during repair.
-  - Any SYSTEM_RESOLVED_PRODUCT_FILTER_CONTRACT predicate supplied upstream. Treat it as authoritative. Preserve each product-specific (PRODUCT_i_MATCH AND HS_i_SCOPE) pair and their OR-union; never flatten HS codes across products. The contract already reflects CURRENT explicit HS > current company-profile resolver scope > older remembered/resolved scope.
+  - The boolean relationship between PRODUCT_DESCRIPTION_NORM and HS scope. If both are active, preserve PRODUCT_MATCH AND HS_SCOPE; never flip it to OR during repair. Never add a description filter to a query that searches by HS code only.
+  - Any SYSTEM_RESOLVED_PRODUCT_FILTER_CONTRACT predicate supplied upstream. Treat it as authoritative. Preserve each product-specific predicate and their OR-union; never flatten HS codes across products. The contract already reflects CURRENT explicit HS > current company-profile resolver scope > older remembered/resolved scope.
   - Port logic (PORT_OF_ORIGIN, PORT_OF_DESTINATION, neutral port rules).
   - Grouping grain (who, which product, by port, etc.).
   - Growth/comparison definitions (current vs previous periods, gaps).

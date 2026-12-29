@@ -3,6 +3,7 @@ import re
 
 from typing import Any, Callable, Dict, List, Optional
 
+from hs_layer import no_un_figures
 from trade_decision.trade_router import route_trade_task
 
 
@@ -525,6 +526,7 @@ def _execute_comtrade_with_text2sql_fallback(
 
     The fallback is deliberately evidence-aware:
       * NO DATA -> TEXT2SQL fallback
+      * a product has no code of its own, and its codes hold mostly other goods -> TEXT2SQL at once, COMTRADE isn't asked
       * COMTRADE technical failure -> no silent fallback
       * clarification/pending -> preserve user interaction
       * real COMTRADE rows -> keep COMTRADE
@@ -536,7 +538,8 @@ def _execute_comtrade_with_text2sql_fallback(
 
     task_id = str(task.get("task_id") or task.get("id") or "trade-task").strip()
 
-    raw_primary = route_trade_task(
+    no_code = "" if task.get("bound_product") else no_un_figures(task.get("hs_scope"))
+    raw_primary = {"text": no_code, "data": {"meta": {"stage": "success", "data_status": "NO_DATA"}}} if no_code else route_trade_task(
         task=task,
         text2sql_handler=text2sql_handler,
         thinking_handler=thinking_handler,
@@ -590,8 +593,8 @@ def _execute_comtrade_with_text2sql_fallback(
     fallback["primary_no_data_text"] = str(primary.get("text") or "").strip()
     if fallback.get("text") and not (fallback.get("pending") or fallback.get("needs_answer")):
         fallback["text"] = (
-            "No matching country-level statistics were available for this scope. "
-            "The following uses available shipment records instead.\n\n" + fallback["text"]
+            (no_code or "No matching country-level statistics were available for this scope. "
+             "The following uses available shipment records instead.") + "\n\n" + fallback["text"]
         )
 
     # Preserve compact provenance for traces/debugging without changing the

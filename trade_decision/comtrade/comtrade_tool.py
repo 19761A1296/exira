@@ -1260,10 +1260,12 @@ def run(question: str) -> Dict[str, Any]:
     if not raw_question:
         out = _pipeline_result("pipeline_exception", narrative="No question given.", error="Empty question")
     else:
-        normalized = normalize_user_message(raw_question)
+        asked = strip_hs_contract(raw_question)
+        normalized = normalize_user_message(asked)
         # never let the normalizer drop explicit HS codes
-        if not set(extract_explicit_hs_codes(raw_question)).issubset(set(extract_explicit_hs_codes(normalized))):
-            normalized = raw_question
+        if not set(extract_explicit_hs_codes(asked)).issubset(set(extract_explicit_hs_codes(normalized))):
+            normalized = asked
+        normalized += raw_question[len(asked):]             # the codes from the HS layer, as they are
         out = execute_prompt_pipeline(normalized)
         out["normalized_query"] = normalized
     data_status, data_status_reason = classify_comtrade_data_status(out)

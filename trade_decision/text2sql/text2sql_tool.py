@@ -211,7 +211,7 @@ This runtime block is authoritative and MUST agree with Prompt A/B. Preserve bus
 - Product matching uses exact substring plus a token-level NGRAM_SEARCH fallback for ASCII product tokens of length >= 4. The fuzzy branch MUST use tokens directly from SPLIT_BY_STRING(td.product_description_norm, ' '), never REGEXP_REPLACE/UPPER/TRIM around the stored column and never whole-description NGRAM_SEARCH. The canonical threshold is 0.80 with a token-length difference of at most 2 characters. REGEXP_EXTRACT_ALL must NOT be used as the ARRAY source on this production cluster.
 - ARRAY_COUNT, SPLIT_BY_STRING, CHAR_LENGTH, ABS, and NGRAM_SEARCH(text, pattern, 2) are permitted for that canonical product predicate.
 - All stored text dimensions used by Text2SQL are already uppercase and whitespace-clean. Keep database columns bare in equality, LIKE, joins, DISTINCT, GROUP BY, COUNT(DISTINCT), and window partitions; never wrap them in UPPER(), LOWER(), or TRIM(). Normalize only user-provided literals before SQL generation.
-- When both PRODUCT_DESCRIPTION_NORM and HS scope apply, they are ALWAYS combined as (PRODUCT_MATCH) AND (HS_SCOPE). Internal OR is allowed only inside PRODUCT_MATCH (exact OR fuzzy) or inside a multi-code HS set. Never use (PRODUCT_MATCH) OR (HS_SCOPE) unless the user explicitly asks for either/union semantics.
+- An HS code of 4 or more digits identifies the product by itself: filter by hs_code ONLY and do not add the product's name as a PRODUCT_DESCRIPTION_NORM filter. When a description filter does apply beside an HS scope (a 2-digit chapter, or words the contract asks for), they are ALWAYS combined as (PRODUCT_MATCH) AND (HS_SCOPE). Internal OR is allowed only inside PRODUCT_MATCH (exact OR fuzzy) or inside a multi-code HS set. Never use (PRODUCT_MATCH) OR (HS_SCOPE) unless the user explicitly asks for either/union semantics.
 - HS scope precedence: CURRENT explicit HS code(s) in the user/sub-question override any older remembered/resolved product HS scope. Reuse saved scope only when the current request supplies no explicit HS scope.
 - JAROWINKLER_SIMILARITY, LEVENSHTEIN, Damerau-Levenshtein, TIMESTAMPDIFF, ILIKE, and Snowflake DATEADD syntax are forbidden.
 - Ports and countries are standardized in production. Countries resolve to canonical uppercase literals and then use direct equality. Ports resolve to one standardized DISTINCT stored value (exact first, contains second, NGRAM_SEARCH >= 0.90 only as typo fallback), then fact rows use direct equality. Never fuzzy-match every fact row. Company matching keeps its existing candidate-resolution rules, but final fact-row comparisons use bare canonical columns.
@@ -232,7 +232,9 @@ def apply_sql_dialect(prompt: str) -> str:
 # Engine session state lives in a shared store (Redis in production),
 # not in this process. See text2sql/session_store.py.
 from trade_decision.session_store import STORE as SESSION_STORE, SessionBusy
-from hs_layer import hs_resolver
+from hs_layer import hs_resolver, product_codes
+from trade_decision.text2sql import product_filter
+from trade_decision.text2sql.top_list_format import top_list
 from trade_decision.text2sql.velodb_sql_optimizer import optimize_velodb_sql
 from trade_decision.text2sql.null_coverage import run_null_coverage
 from trade_decision.text2sql.coverage.coverage_dedupe import dedupe_sql, run_country_coverage
@@ -446,6 +448,9 @@ def sanitize_sql_literal(value: str) -> str:
 # Canonical product/HS filter contract. Keep this in sync with Prompt A/B and the thinking layer.
 PRODUCT_FUZZY_NGRAM_THRESHOLD = 0.80
 PRODUCT_SCOPE_CONTRACT_HEADER = "SYSTEM_RESOLVED_PRODUCT_FILTER_CONTRACT"
+# An HS code with this many digits or more identifies the product by itself.
+HS_CODE_ONLY_MIN_DIGITS = int(os.getenv("HS_CODE_ONLY_MIN_DIGITS", "4") or "4")
+CODE_ONLY_LINE = "Search: HS code only"
 PRODUCT_MATCH_STOPWORDS = {"A", "AN", "THE", "OF", "AND", "OR", "FOR", "WITH", "IN", "ON", "TO", "BY"}
 
 def _sql_string_literal(value: str) -> str:
@@ -503,6 +508,58 @@ def build_canonical_product_match_sql(product_term: str, alias: str = "td") -> s
     # Multi-word products: exact phrase OR all meaningful tokens, each with its own
     # exact/fuzzy token match. This keeps required product words conjunctive.
     return f"({exact_phrase} OR ({' AND '.join(token_predicates)}))"
+
+def build_product_pair(term: str, hs_codes: List[str], hs_sql: str, set_apart: Optional[List[str]],
+                       shared_codes: Optional[List[str]] = None, line: Optional[str] = None) -> Tuple[str, str]:
+    """(SQL predicate, "Search:" line) for one product and its HS codes.
+    line: its name in the checked product table. Then the words are whole words, "STAINLESS|INOX" is one of the two,
+    and a 2-digit chapter counts alone: garments are all of 61 and 62.
+
+    Most records describe a product in another language, by brand or by a short trade name,
+    so asking for its English name beside the code drops most of the real trade.
+      - codes of 4+ digits           -> the code alone
+      - the product is only a part of its code (basmati in 100630)
+                                     -> the code AND the words that set it apart
+      - shared_codes given           -> only these codes need the words, the others don't
+                                        (coir mats: 570220 alone, 570390 AND "coir")
+      - a 2-digit chapter, or set_apart is None (not judged, or the user asked for both)
+                                     -> the code AND the product's words
+    """
+    if set_apart is None or (not line and any(len(c) < HS_CODE_ONLY_MIN_DIGITS for c in hs_codes)):
+        return (f"(({build_canonical_product_match_sql(term, alias='td')}) AND ({hs_sql}))",
+                "Search: HS code AND the product's words")
+    if not set_apart:
+        return (f"({hs_sql})",
+                f"{CODE_ONLY_LINE}. The code already means this product: never add its name as a description filter")
+    words = " AND ".join(hs_resolver.any_word_sql(w) if line else f"({build_canonical_product_match_sql(w, alias='td')})" for w in set_apart)
+    own = [c for c in hs_codes if c not in (shared_codes or hs_codes)]
+    if own:
+        shared = [c for c in hs_codes if c not in own]
+        return (f"({build_canonical_hs_scope_sql(own)} OR (({words}) AND {build_canonical_hs_scope_sql(shared)}))",
+                f"Search: HS {', '.join(own)} alone, and HS {', '.join(shared)} only with the word(s): "
+                f"{', '.join(set_apart).upper()}. Copy both halves: the first must not get a description filter")
+    return (f"(({words}) AND ({hs_sql}))",
+            f"Search: HS code AND the word(s) that set the product apart inside it: {', '.join(set_apart).upper()}")
+
+
+def product_words_error(sql: str, query_text: str) -> str:
+    """Error text for Prompt B when the SQL also filters by the name of a product whose contract
+    says "HS code only". "" when there is nothing to repair."""
+    contract = (query_text or "").partition(PRODUCT_SCOPE_CONTRACT_HEADER)[2]
+    if not re.search(r"(?i)product_description_norm", sql or ""):
+        return ""
+    # Words that another product of this question needs: COTTON in chapter 52, beside cotton t-shirts.
+    needed = {w.upper() for w in re.findall(r"(?i)product_description_norm\s+LIKE\s+'%([^']*)%'", contract)}
+    needed |= {w for words in re.findall(r"product_description_norm MATCH_ANY '([^']*)'", contract) for w in words.split()}
+    for term in re.findall(rf"(?m)^Product: (.+)\nScope source: .*\nSelected HS scope: .*\n{CODE_ONLY_LINE}", contract):
+        for word in dedupe_preserve([normalize_product_key(term)] + product_match_tokens(term)):
+            if word in needed:
+                continue
+            if re.search(rf"(?i)product_description_norm\s+LIKE\s+'%{re.escape(word)}%'", sql):
+                return (f"The filter on product_description_norm for '{word}' must be removed. The contract says "
+                        f"'{CODE_ONLY_LINE}' for {term}: keep its hs_code predicate and nothing else for the product.")
+    return ""
+
 
 def build_canonical_hs_scope_sql(
     hs_codes: List[str],
@@ -621,13 +678,13 @@ def safe_fallback_followups(session: Dict[str, Any], exclude_questions: Optional
     if session["active_focus"].get("hs_code") and not str(p).lower().startswith("hs"):
         p = f"HS {p}"
     candidates = [
-        f"Who are the top buyers of {p} in the last 24 months?",
-        f"Which countries are showing increasing demand for {p} in the last 24 months?",
+        f"Who are the top buyers of {p} in the last 12 months?",
+        f"Which countries are showing increasing demand for {p} in the last 12 months?",
         f"Which markets have low competition for {p} in the last 12 months?",
-        f"Which buyers pay premium prices for {p} in the last 24 months?",
+        f"Which buyers pay premium prices for {p} in the last 12 months?",
         f"Which month does demand for {p} usually peak over the last 36 months?",
-        f"What is the average price of {p} in the last 24 months?",
-        f"Which ports are most active for {p} in the last 24 months?",
+        f"What is the average price of {p} in the last 12 months?",
+        f"Which ports are most active for {p} in the last 12 months?",
         f"Who are the new buyers of {p} in the last 12 months?",
     ]
     banned = {normalize_question_key(q) for q in get_last_6_followups_shown(session)}
@@ -1069,6 +1126,8 @@ def get_unknown_product_terms(session: Dict[str, Any], product_terms: List[str])
             unknown_terms.append(clean)
     return dedupe_preserve(unknown_terms)
 
+_PRICE_ASKED_RE = re.compile(r"(?i)\b(?:pric\w*|unit values?|per (?:kg|kilo\w*|ton\w*|piece|unit|litre|liter|pair)|cost\w*|cheap\w*|expensive|premium)\b")
+
 def build_product_scopes_context(
     original_query: str,
     session: Dict[str, Any],
@@ -1094,20 +1153,28 @@ def build_product_scopes_context(
     than appending duplicates.
     """
     memory = session["active_focus"].get("product_hs_memory", {}) or {}
+    # The HS layer above has already decided this question. Codes of an earlier question in the chat must never be
+    # added: "coffee HS 090121" once became "coffee under 0901 OR 090121", because 0901 was still in the memory.
+    decided_above = session["active_focus"].get("external_hs_scope") is not None
     base_query = (original_query or "").split(f"\n\n{PRODUCT_SCOPE_CONTRACT_HEADER}", 1)[0].rstrip()
 
     cleaned_terms = []
     for term in product_terms or []:
         if isinstance(term, str) and term.strip() and not is_non_product_term(term):
             cleaned_terms.append(re.sub(r"\s+", " ", term.strip()))
-    if not cleaned_terms:
+    if not cleaned_terms and not decided_above:
         q_norm = normalize_product_key(base_query)
         for item in memory.values():
             term = item.get("product_term")
-            if term and normalize_product_key(term) in q_norm:
+            # whole words only: RICE is not in PRICE
+            if term and re.search(r"(?<![A-Z0-9])" + re.escape(normalize_product_key(term)) + r"(?![A-Z0-9])", q_norm):
                 cleaned_terms.append(term)
     cleaned_terms = dedupe_preserve(cleaned_terms)
 
+    how_to_search = {
+        normalize_product_key(p["term"]): (p.get("set_apart"), p.get("shared_codes"), p.get("line"))
+        for p in (session["active_focus"].get("external_hs_scope") or {}).get("products") or [] if p.get("term")
+    }
     override_map = explicit_hs_overrides or {}
     profile_map = profile_hs_overrides or {}
     current_exact_hs_codes = set(extract_exact_hs_codes(base_query))
@@ -1141,24 +1208,28 @@ def build_product_scopes_context(
         if not hs_codes:
             continue
 
-        product_sql = build_canonical_product_match_sql(term, alias="td")
         hs_sql = build_canonical_hs_scope_sql(
             hs_codes, alias="td", exact_hs_codes=[c for c in hs_codes if c in current_exact_hs_codes]
         )
-        pair_predicate = f"(({product_sql}) AND ({hs_sql}))"
+        how = how_to_search.get(term_key, (None, None, None))
+        pair_predicate, search_line = build_product_pair(term, hs_codes, hs_sql, *how)
         pair_predicates.append(pair_predicate)
+        kinds = product_codes.note_for_prices(how[2], hs_codes) if _PRICE_ASKED_RE.search(base_query) else ""
+        if kinds:
+            search_line += f"\nKinds with their own prices: {kinds}. A price or unit value of all of them together means nothing: give each kind its own row"
         blocks.append(
             f"Product: {term}\n"
             f"Scope source: {scope_source}\n"
             f"Selected HS scope: {', '.join(hs_codes)}\n"
-            "Authoritative product-specific pair (preserve these semantics exactly):\n"
+            f"{search_line}\n"
+            f"{product_filter.PAIR_LINE}\n"
             f"{pair_predicate}"
         )
 
     if hs_only_codes is None:
         hs_only_codes = session["active_focus"].get("pending_hs_only_codes") or []
     hs_only_codes = sorted(set(c for c in [normalize_hs_token(x) for x in hs_only_codes] if c))
-    if hs_only_codes and blocks:
+    if hs_only_codes and (blocks or decided_above):
         hs_only_sql = build_canonical_hs_scope_sql(
             hs_only_codes, alias="td", exact_hs_codes=[c for c in hs_only_codes if c in current_exact_hs_codes]
         )
@@ -1178,8 +1249,8 @@ def build_product_scopes_context(
         "HS precedence: CURRENT explicit user HS > current-query COMPANY_PROFILE_RESOLVER scope > latest saved session product scope.\n"
         "Company-profile resolver scopes apply ONLY to this current company-scoped query and must not be treated as generic/global product HS memory.\n"
         "The product-to-HS scopes below already reflect that precedence. Do not infer, broaden, narrow, or reconstruct them.\n"
-        "For EACH product, preserve PRODUCT_MATCH AND ITS OWN HS_SCOPE. NEVER flatten HS codes from different products into one shared HS list.\n"
-        "When more than one product-specific pair is listed, the allowed portfolio filter is the OR-union of the COMPLETE pairs: (PRODUCT_1 AND HS_1) OR (PRODUCT_2 AND HS_2) ... .\n"
+        "For EACH product, use ITS OWN predicate exactly as written below. Its \"Search\" line says whether a description filter belongs in it. NEVER flatten HS codes from different products into one shared HS list.\n"
+        "When more than one product is listed, the allowed portfolio filter is the OR-union of the COMPLETE predicates: (PRODUCT_1) OR (PRODUCT_2) ... .\n"
         "If the user requests a per-product comparison/breakdown, keep pair identity when deriving product groups; do not cross-apply another product's HS codes.\n"
         "OR is permitted inside each product predicate for exact-vs-fuzzy matching and inside one product's HS predicate when that product has several HS codes.\n"
         "If SQL repeats the scope in more than one CTE, every occurrence must preserve exactly the same semantics. Prefer one scoped_data/base_scope CTE.\n\n"
@@ -1409,6 +1480,7 @@ def run_hs_resolution_layer(
             recent_turns=recent_turns(session),
             log=dbg,
             parse=parse,
+            store=SESSION_STORE,
         )
     except Exception as exc:
         dbg("HS RESOLUTION LAYER FAILED", f"{type(exc).__name__}: {exc}")
@@ -1652,7 +1724,7 @@ def generate_post_execution_followups(session: Dict[str, Any]) -> List[str]:
 def build_prompt_a(user_query: str) -> str:
     if not has_real_prompt(PROMPT_A_TEMPLATE):
         raise RuntimeError("PROMPT_A_TEMPLATE not configured")
-    prompt = PROMPT_A_TEMPLATE.replace("{current_date}", current_date_pretty()).replace("{user_query}", user_query)
+    prompt = PROMPT_A_TEMPLATE.replace("{current_date}", current_date_pretty()).replace("{user_query}", product_filter.named(user_query))
     return apply_sql_dialect(prompt)
 
 def build_prompt_b(user_query: str, interpretation: str, plan: str, attempt_history: str, latest_sql: str, latest_error: str, attempt_index: int) -> str:
@@ -1661,7 +1733,7 @@ def build_prompt_b(user_query: str, interpretation: str, plan: str, attempt_hist
     prompt = (
         PROMPT_B_TEMPLATE
         .replace("{current_date}", current_date_pretty())
-        .replace("{user_query}", user_query)
+        .replace("{user_query}", product_filter.named(user_query))
         .replace("{interpretation_summary}", interpretation)
         .replace("{sql_implementation_plan}", plan)
         .replace("{schema_description}", SCHEMA_DESCRIPTION)
@@ -2068,7 +2140,7 @@ def execute_prompt_pipeline(final_query_text: str) -> Dict[str, Any]:
         a_prompt = build_prompt_a(final_query_text)
         a_raw = call_gemini(a_prompt, max_tokens=PROMPT_A_MAX_TOKENS, temperature=0.0)
         a_parts = parse_prompt_a_output(a_raw)
-        sql_to_run = enforce_static_velodb_sql_contract((a_parts.get("sql") or "").strip(), final_query_text)
+        sql_to_run = top_list(enforce_static_velodb_sql_contract(product_filter.filled((a_parts.get("sql") or "").strip(), final_query_text), final_query_text))
         dbg("SQL FROM PROMPT A", sql_to_run)
         if not sql_to_run:
             return {
@@ -2084,7 +2156,7 @@ def execute_prompt_pipeline(final_query_text: str) -> Dict[str, Any]:
                 "error": "Prompt A did not produce SQL",
             }
 
-        attempts = []
+        attempts, asked_for = [], []
         bound_match = re.search(r"Use only HS code (\d{2,16}) for the product being analyzed", final_query_text, re.I)
         for attempt_idx in range(1, MAX_SQL_FIX_ATTEMPTS + 1):
             if bound_match and not verify_sql_hs(sql_to_run, [bound_match.group(1)], comtrade=False):
@@ -2097,7 +2169,15 @@ def execute_prompt_pipeline(final_query_text: str) -> Dict[str, Any]:
             executed_sql = dedupe_sql(optimize_velodb_sql(sql_to_run))
             if executed_sql != sql_to_run:
                 dbg("VELODB OPTIMIZED + DEDUPED SQL (EXECUTED)", executed_sql)
-            ok, rows, cols, err = run_sql(executed_sql)
+            # The filter of each product is checked before every query, because the AI or a repair can lose a part of it.
+            # Prompt B gets the same fault only once, so this is never a loop: then the query runs as it is.
+            not_whole = product_filter.missing(sql_to_run, final_query_text)
+            wrong_words = product_words_error(sql_to_run, final_query_text) if attempt_idx == 1 else ""
+            to_repair = "\n".join(filter(None, [not_whole, wrong_words]))
+            if attempt_idx == MAX_SQL_FIX_ATTEMPTS or (not_whole in asked_for and not wrong_words):
+                to_repair = ""
+            asked_for.append(not_whole)
+            ok, rows, cols, err = (False, [], [], to_repair) if to_repair else run_sql(executed_sql)
             if ok:
                 rows = correct_insufficient_history(convert_decimals(rows))
                 status = None
@@ -2190,6 +2270,7 @@ def execute_prompt_pipeline(final_query_text: str) -> Dict[str, Any]:
                     "null_coverage_note": null_cov.get("note") or "",
                     "country_coverage": {k: v for k, v in country_cov.items() if k != "note"},
                     "country_coverage_note": country_cov.get("note") or "",
+                    "left_out_note": product_filter.left_out(sql_to_run, final_query_text),
                     "visualization": visualization,
                     "sql": sql_to_run,
                     # What VeloDB actually ran: optimizer + coverage dedupe applied.
@@ -2209,7 +2290,7 @@ def execute_prompt_pipeline(final_query_text: str) -> Dict[str, Any]:
             # rewrite a valid query because the compute group happened to be unavailable.
             # Retry the exact same SQL; if all attempts fail, surface a service-availability
             # failure so callers can stop dependent TRADE nodes rather than changing source.
-            if is_transient_velodb_error(err):
+            if not to_repair and is_transient_velodb_error(err):
                 if attempt_idx == MAX_SQL_FIX_ATTEMPTS:
                     return {
                         "stage": "sql_infrastructure_failure",
@@ -2232,7 +2313,7 @@ def execute_prompt_pipeline(final_query_text: str) -> Dict[str, Any]:
                     time.sleep(delay)
                 continue
 
-            local_repair = apply_known_velodb_compatibility_repairs(sql_to_run, err, final_query_text)
+            local_repair = sql_to_run if to_repair else apply_known_velodb_compatibility_repairs(sql_to_run, err, final_query_text)
             if local_repair != sql_to_run:
                 sql_to_run = local_repair
                 dbg("LOCAL VELODB COMPATIBILITY REPAIR", sql_to_run)
@@ -2262,8 +2343,16 @@ def execute_prompt_pipeline(final_query_text: str) -> Dict[str, Any]:
                 latest_error=err,
                 attempt_index=attempt_idx,
             )
-            b_raw = call_gemini(b_prompt, max_tokens=PROMPT_B_MAX_TOKENS, temperature=0.0)
-            sql_to_run = enforce_static_velodb_sql_contract(parse_prompt_b_output(b_raw), final_query_text)
+            try:
+                b_raw = call_gemini(b_prompt, max_tokens=PROMPT_B_MAX_TOKENS, temperature=0.0)
+            except Exception as exc:
+                if not to_repair:
+                    raise
+                dbg("FILTER REPAIR FAILED, THE QUERY RUNS AS IT IS", f"{type(exc).__name__}: {exc}")
+                b_raw = ""
+            repaired = top_list(enforce_static_velodb_sql_contract(product_filter.filled(parse_prompt_b_output(b_raw), final_query_text), final_query_text))
+            if repaired or not to_repair:       # a query that could run is never replaced by nothing
+                sql_to_run = repaired
 
         return {
             "stage": "unknown_failure",
@@ -2333,8 +2422,8 @@ def handle_pending_domain_selection(req: ChatRequest, session: Dict[str, Any], p
         if pending_domain.get("setup_only") or not original_query or normalize_product_key(original_query) == normalize_product_key(product_term):
             session["state"] = STATE_IDLE
             followups = [
-                f"Who are the top buyers of {product_term} in the last 24 months?",
-                f"Which countries are showing increasing demand for {product_term} in the last 24 months?",
+                f"Who are the top buyers of {product_term} in the last 12 months?",
+                f"Which countries are showing increasing demand for {product_term} in the last 12 months?",
                 f"Which month does demand for {product_term} usually peak over the last 36 months?",
             ]
             store_followups(session, followups)
@@ -2552,8 +2641,8 @@ def _chat_impl(req: ChatRequest, session: Dict[str, Any]):
             assistant_text = f"Got it. I’ll focus on HS: {label}"
             append_turn(session, "assistant", assistant_text)
             followups = [
-                f"Who are the top buyers of HS {label} in the last 24 months?",
-                f"Which countries are showing increasing demand for HS {label} in the last 24 months?",
+                f"Who are the top buyers of HS {label} in the last 12 months?",
+                f"Which countries are showing increasing demand for HS {label} in the last 12 months?",
                 f"Which month does demand for HS {label} usually peak over the last 36 months?",
             ]
             store_followups(session, followups)
@@ -2571,8 +2660,8 @@ def _chat_impl(req: ChatRequest, session: Dict[str, Any]):
             assistant_text = f"Got it. I’ll focus on: {product_term}"
             append_turn(session, "assistant", assistant_text)
             followups = [
-                f"Who are the top buyers of {product_term} in the last 24 months?",
-                f"Which countries are showing increasing demand for {product_term} in the last 24 months?",
+                f"Who are the top buyers of {product_term} in the last 12 months?",
+                f"Which countries are showing increasing demand for {product_term} in the last 12 months?",
                 f"Which month does demand for {product_term} usually peak over the last 36 months?",
             ]
             store_followups(session, followups)
@@ -2970,6 +3059,7 @@ def _confirm_impl(session_id: str, session: Dict[str, Any], decision: str):
     # (not to history / Prompt C), null coverage first, then country coverage.
     null_note = (result.get("null_coverage_note") or "").strip()
     country_note = (result.get("country_coverage_note") or "").strip()
+    left_out = (result.get("left_out_note") or "").strip()
     extra_note = ""
     if not null_note and result.get("selected_product"):
         n = result["selected_product"]["shipment_count"]
@@ -2977,7 +3067,7 @@ def _confirm_impl(session_id: str, session: Dict[str, Any], decision: str):
     elif not null_note and (result.get("seasonality_evidence") or {}).get("scope_record_count") is not None:
         n = int(result["seasonality_evidence"]["scope_record_count"])
         extra_note = f"**Data coverage:** {n:,} matching shipment records in the seasonality window; missing-name percentages were not computed for this result."
-    shown = "\n\n".join(part for part in (narrative, null_note, country_note, extra_note) if part)
+    shown = "\n\n".join(part for part in (narrative, left_out, null_note, country_note, extra_note) if part)
     messages = [msg_answer(shown, data=trace)]
     if followups:
         messages.append(msg_followup(followups, title="Follow-up questions:"))

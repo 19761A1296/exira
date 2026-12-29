@@ -719,6 +719,12 @@ def init_state(d=None):
         None
     )
 
+    # Without this line the waiting HS question is lost: a run only keeps the keys listed here.
+    d.setdefault(
+        "pending_hs_pick",
+        None
+    )
+
     d.setdefault(
         "scope_label",
         ""
@@ -2914,17 +2920,16 @@ def _thinking_task_handler(task: dict) -> dict:
         or {}
     )
 
-    # HS codes were resolved by the HS layer above the routes: pass them as a note
-    # the thinking master can copy into its sub-questions.
-    hs_note = HS.thinking_note(task.get("hs_scope"))
-    if hs_note:
-        execution_query = f"{execution_query}\n\n{hs_note}"
+    # HS codes were resolved by the HS layer above the routes: the thinking master
+    # adds them to each sub-question that names the product.
+    if HS.has_scope(task.get("hs_scope")):
         S.thinking_hs.append({"question": query, "hs_scope": HS.for_route(task.get("hs_scope"), "THINKING")})
 
     final_raw = thinking_run(
         execution_query,
         S.sid,
         dependency_answers=dependency_answers,
+        scope=task.get("hs_scope"),
     )
     final = convert_result_for_user(final_raw, current_currency_context())
 
@@ -3199,6 +3204,11 @@ def finish_flow(out: dict):
     currency_ctx = current_currency_context()
     if currency_ctx.get("active"):
         trace["currency"] = currency_trace(currency_ctx)
+
+    # Which meaning of a word was used ("nuts"), when the HS layer chose one instead of asking.
+    assumed = HS.what_was_assumed(S.last_flow)
+    if assumed and out.get("answer"):
+        out["answer"] = f"{out['answer']}\n\n{assumed}"
 
     trace = stamp_execution_context(trace)
     qr.step("write")
@@ -3503,8 +3513,14 @@ def handle_message(text: str, from_list: bool = False):
 
     # ---- the HS layer's domain pick, before the flow starts ----
     if S.get("pending_hs_pick"):
-        resume_hs_pick(text)
-        return
+        pick = S.pending_hs_pick["pick"]
+        if HS.read_pick_reply(pick, text) != "new_question":
+            resume_hs_pick(text)            # an unclear reply is asked once more, then the first option is taken
+            return
+        # A new question closes the picker. It must not run with the old product.
+        S.pending_hs_pick = None
+        S.selecting = False
+        S.options = []
 
     # ---- an HS domain pick, possibly in the middle of a flow ----
     if S.pending_clarify:
@@ -3997,6 +4013,8 @@ def open_company(company_id: int):
     S.scope_history = []
     S.hs_code = None
     S.options = []
+    S.selecting = False
+    S.pending_hs_pick = None
     S.candidates = collect_hs_from_memory(build_memory(), HS2_DOMAIN_MAP)
 
     db.touch_company(company_id)
@@ -4032,6 +4050,7 @@ def resume_session(session_id: int):
     S.append_queries = [a["question"] for a in S.answers if a.get("question")][-MAX_SESSION_QUERIES:]
     S.options = []
     S.selecting = False
+    S.pending_hs_pick = None
     S.pending_clarify = None
     S.pending_input = None
     S.flow_run = None

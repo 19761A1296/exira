@@ -67,6 +67,7 @@ import time
 import uuid
 from typing import Any, Dict, List, Optional
 
+import hs_layer as HS
 from trade_decision.session_store import STORE
 
 from trade_decision.thinking import thinking_webtool
@@ -183,7 +184,7 @@ HOW TO WRITE A SUB-QUESTION
 - Make it complete on its own. Write in the product or HS code, geography, direction
   (imports into / exports from), time period and metric. Take missing product / HS details
   from CONTEXT when the user query clearly refers to them.
-- When CONTEXT contains a known product -> selected HS mapping for the product being analyzed, carry BOTH into the database sub-question. Shipment-level matching requires product-description AND selected HS scope; country statistics use HS category only and must disclose that granularity. Never rewrite that confirmed scope as product OR HS.
+- A product whose HS codes are already chosen is named under USER QUERY. Write its name exactly as it stands there: the system adds its complete filter to every database sub-question that names it. When USER QUERY itself carries a "Resolved HS scope" note instead, copy the codes and the note beside the product into the sub-question. For any other product, carry the known product -> HS mapping from CONTEXT into the sub-question when there is one. Country statistics use HS category only and must disclose that granularity. Never rewrite a confirmed scope as product OR HS.
 - If the user explicitly says “use both HS code and product description”, preserve that requirement in every database sub-question that computes the requested metric.
 - When a formula is needed, define it exactly, for example "share of the top 5 buyers in
   total trade value" or "HHI computed on each buyer's share of total trade value".
@@ -226,10 +227,11 @@ def _format_steps_for_master(steps: List[Dict[str, Any]]) -> str:
 
 
 def decide_next(query: str, context: Dict[str, Any], steps: List[Dict[str, Any]],
-                dependency_answers: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    """Return {"action": "ask"|"finish", "sub_question", "reason", "fallback"}."""
+                dependency_answers: Optional[Dict[str, Any]] = None, products: str = "") -> Dict[str, Any]:
+    """Return {"action": "ask"|"finish", "sub_question", "reason", "fallback"}.
+    products: which products of the query have their HS codes (hs_layer.thinking_products)."""
     prompt = (THINKING_MASTER_PROMPT
-              .replace("{query}", query)
+              .replace("{query}", "\n\n".join(filter(None, [query, products])))
               .replace("{context}", format_context(context))
               .replace("{dependencies}", format_dependencies(dependency_answers))
               .replace("{skeleton}", PROMPT_A_SKELETON_BIBLE_THINKING)
@@ -292,7 +294,11 @@ def _from_web(out: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def run_step(n: int, decision: Dict[str, Any]) -> Dict[str, Any]:
+def run_step(n: int, decision: Dict[str, Any], scope: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """scope: the HS codes of the query's products. A database question gets the filter of those that it names."""
+    def ask_shipments() -> Dict[str, Any]:
+        return _from_text2sql(run_text2sql(HS.sub_question((sub_q or "").upper(), scope, "TEXT2SQL")))
+
     started = time.time()
     sub_q = decision["sub_question"]
     tagged = tag(sub_q)
@@ -306,22 +312,25 @@ def run_step(n: int, decision: Dict[str, Any]) -> Dict[str, Any]:
             result = _from_web(thinking_webtool.run(sub_q))
         elif tagged["tool"] == TOOL_COMTRADE:
             print(f"[THINKING COMTRADE] {sub_q}")
-            comtrade_out = run_comtrade(sub_q)
+            # A product without a code of its own: the UN total would be mostly about other goods.
+            no_code = HS.no_un_figures(scope, sub_q)
+            comtrade_out = ({"stage": "success", "data_status": "NO_DATA"} if no_code
+                            else run_comtrade(HS.sub_question(sub_q, scope, "COMTRADE")))
             data_status = str(comtrade_out.get("data_status") or "").upper().strip()
             if (data_status == "NO_DATA" and comtrade_out.get("stage") == "success"
                     and not comtrade_out.get("error")):
-                upper_q = (sub_q or "").upper()
-                print(f"[THINKING FALLBACK] COMTRADE NO DATA -> TEXT2SQL: {upper_q}")
-                result = _from_text2sql(run_text2sql(upper_q))
+                print(f"[THINKING FALLBACK] COMTRADE NO DATA -> TEXT2SQL: {sub_q}")
+                result = ask_shipments()
                 result["tool"] = "text2sql"
                 result["fallback_from"] = "comtrade"
                 result["fallback_reason"] = "NO_DATA"
+                if no_code:
+                    result["response"] = f"{no_code}\n\n{result['response']}"
             else:
                 result = _from_text2sql(comtrade_out)      # same result shape as text2sql_thinking
         else:
-            upper_q = (sub_q or "").upper()
-            print(f"[THINKING TEXT2SQL] {upper_q}")
-            result = _from_text2sql(run_text2sql(upper_q))
+            print(f"[THINKING TEXT2SQL] {sub_q}")
+            result = ask_shipments()
     except Exception as exc:                      # both tools are no-raise; this is a last guard
         result = {"status": STATUS_FAILED, "response": "", "sql": "", "rows": [], "cols": [],
                   "visualization": {}, "citations": [], "error": f"{type(exc).__name__}: {exc}"}
@@ -362,8 +371,9 @@ def _trace(step: Dict[str, Any]) -> Dict[str, Any]:
 # =========================================================
 def run(query: str, engine_id: Optional[str],
         dependency_answers: Optional[Dict[str, Any]] = None,
-        display_query: Optional[str] = None) -> Dict[str, Any]:
-    """Thinking layer for one query. Never raises; the temp engine session is always deleted."""
+        display_query: Optional[str] = None, scope: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Thinking layer for one query. Never raises; the temp engine session is always deleted.
+    scope: the HS codes of its products, from the HS layer (the hs_scope of the task)."""
     started = time.time()
     query = (query or "").strip()
     user_facing_query = (display_query or query or "").strip()
@@ -419,12 +429,12 @@ def run(query: str, engine_id: Optional[str],
 
         stopped = f"step limit reached ({MAX_STEPS})"
         while len(steps) < MAX_STEPS:
-            decision = decide_next(query, context, steps, dependency_answers)
+            decision = decide_next(query, context, steps, dependency_answers, HS.thinking_products(scope))
             # dbg("THINKING_MASTER DECISION", decision)
             if decision["action"] == "finish":
                 stopped = decision["reason"] or "master finished"
                 break
-            steps.append(run_step(len(steps) + 1, decision))
+            steps.append(run_step(len(steps) + 1, decision, scope))
 
         connected = connect(user_facing_query, context, steps, dependency_answers)
         final.update(text=connected["text"], charts=connected["charts"], sources=connected["sources"],

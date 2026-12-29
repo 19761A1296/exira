@@ -11,10 +11,15 @@ from hs_layer.hs_layer import (
     decider_summary,
     for_route,
     has_scope,
+    no_un_figures,
+    read_pick_reply,
     resolve_flow,
     strip_contract,
+    sub_question,
     thinking_note,
+    thinking_products,
     truncate_for_comtrade,
+    what_was_assumed,
 )
 
 __all__ = [
@@ -23,8 +28,13 @@ __all__ = [
     "decider_summary",
     "for_route",
     "has_scope",
+    "no_un_figures",
+    "read_pick_reply",
     "resolve_flow",
     "strip_contract",
+    "sub_question",
     "thinking_note",
+    "thinking_products",
     "truncate_for_comtrade",
+    "what_was_assumed",
 ]

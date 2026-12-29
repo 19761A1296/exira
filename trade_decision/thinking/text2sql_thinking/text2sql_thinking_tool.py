@@ -82,6 +82,10 @@ from dotenv import load_dotenv
 
 from trade_decision.thinking.text2sql_thinking.velodb_sql_optimizer import optimize_velodb_sql
 from trade_decision.thinking.text2sql_thinking.coverage_dedupe import dedupe_sql
+# The product filter is written and checked in the same way as in text2sql.
+from trade_decision.text2sql import product_filter
+from trade_decision.text2sql.top_list_format import top_list
+from trade_decision.text2sql.text2sql_tool import product_words_error
 from trade_decision.thinking.text2sql_thinking.text2sql_thinking_prompts.text2sql_thinking_prompts_all import (
     NORMALIZE_PROMPT_THINKING_TEMPLATE,
     PROMPT_A_SKELETON_BIBLE_THINKING,
@@ -172,8 +176,8 @@ This hard runtime guard MUST agree with the native VeloDB rules inside Prompt A/
 - Product matching uses exact substring plus token-level NGRAM_SEARCH for ASCII product tokens length >=4. Use SPLIT_BY_STRING(td.product_description_norm, ' ') directly, require token-length difference <=2, and NGRAM_SEARCH(token, pattern, 2) >= 0.80. Never wrap product_description_norm in UPPER/LOWER/TRIM/REGEXP_REPLACE and never run NGRAM_SEARCH against the entire long description.
 - ARRAY_COUNT, SPLIT_BY_STRING, CHAR_LENGTH, ABS and NGRAM_SEARCH are permitted for that canonical product predicate. REGEXP_EXTRACT_ALL must NOT be used as the ARRAY source on this production cluster.
 - All stored text dimensions used by thinking Text2SQL are already uppercase and whitespace-clean. Keep columns bare in equality, LIKE, joins, DISTINCT, GROUP BY, COUNT(DISTINCT), and window partitions. Normalize only user-provided literals before SQL generation.
-- When both product-description matching and HS scope are active for one product, combine them as (PRODUCT_MATCH) AND (HS_SCOPE).
-- For multiple product-specific mappings, preserve each pair independently and combine complete pairs with OR: (PRODUCT_1 AND HS_1) OR (PRODUCT_2 AND HS_2) ... . Never flatten HS codes across products.
+- An HS code of 4 or more digits identifies the product by itself: filter by hs_code ONLY and do not add the product's name as a description filter, unless the note beside the product says to also match its words. When a description filter does apply beside an HS scope (such a note, a 2-digit chapter, or word(s) the question names to set the product apart inside its code), combine them as (PRODUCT_MATCH) AND (HS_SCOPE).
+- For multiple product-specific mappings, keep each product's own filter and combine the complete filters with OR: (PRODUCT_1 filter) OR (PRODUCT_2 filter) ... . Never flatten HS codes across products.
 - SYSTEM_RESOLVED_PRODUCT_FILTER_CONTRACT, when present in the incoming question/context, is authoritative. Preserve every product-specific pair and overall predicate exactly.
 - HS precedence: CURRENT explicit user HS > current-query company-profile resolver scope supplied in the authoritative contract > older remembered/resolved scope.
 - Ports and countries are standardized in production. Countries use direct equality after canonical resolution. Ports resolve against DISTINCT stored candidates (exact first, contains second, NGRAM_SEARCH >= 0.90 only as typo fallback), then fact rows use direct equality. Never fuzzy-match every fact row. Company matching keeps its existing rules, but final comparisons use bare canonical columns.
@@ -527,7 +531,7 @@ def normalize_message(raw_message: str) -> str:
 def build_prompt_a(user_query: str) -> str:
     prompt = (PROMPT_A_THINKING_TEMPLATE
               .replace("{current_date}", current_date_pretty())
-              .replace("{user_query}", user_query))
+              .replace("{user_query}", product_filter.named(user_query)))
     return apply_sql_dialect(prompt)
 
 
@@ -535,7 +539,7 @@ def build_prompt_b(user_query: str, interpretation: str, plan: str, attempt_hist
                    latest_sql: str, latest_error: str, attempt_index: int) -> str:
     prompt = (PROMPT_B_THINKING_TEMPLATE
               .replace("{current_date}", current_date_pretty())
-              .replace("{user_query}", user_query)
+              .replace("{user_query}", product_filter.named(user_query))
               .replace("{interpretation_summary}", interpretation)
               .replace("{sql_implementation_plan}", plan)
               .replace("{schema_description}", SCHEMA_DESCRIPTION)
@@ -954,6 +958,7 @@ def run(question: str) -> Dict[str, Any]:
     a_raw = ""
     a_parts = {"interpretation_summary": "", "sql_plan": "", "sql": "", "raw": ""}
     attempts: List[Dict[str, str]] = []
+    asked_for: List[str] = []
     sql_to_run = ""
 
     def done(stage: str, **kw) -> Dict[str, Any]:
@@ -978,7 +983,7 @@ def run(question: str) -> Dict[str, Any]:
             dbg("AUTHORITATIVE HS INPUT CONTRACT", hs_input_contract)
         a_raw = call_gemini(build_prompt_a(question), max_tokens=PROMPT_A_MAX_TOKENS, temperature=0.0)
         a_parts = parse_prompt_a_output(a_raw)
-        sql_to_run = enforce_static_velodb_sql_contract((a_parts.get("sql") or "").strip(), question)
+        sql_to_run = top_list(enforce_static_velodb_sql_contract(product_filter.filled((a_parts.get("sql") or "").strip(), question), question))
         dbg("SQL FROM PROMPT A", sql_to_run)
 
         if not sql_to_run:
@@ -994,11 +999,20 @@ def run(question: str) -> Dict[str, Any]:
             executed_sql = dedupe_sql(optimize_velodb_sql(sql_to_run))
             if executed_sql != sql_to_run:
                 dbg("VELODB OPTIMIZED + DEDUPED SQL (EXECUTED)", executed_sql)
-            ok, rows, cols, err = run_sql(executed_sql)
+            # The filter of each product is checked before every query, because the AI or a repair can lose a part of it.
+            # Prompt B gets the same fault only once, so this is never a loop: then the query runs as it is.
+            not_whole = product_filter.missing(sql_to_run, question)
+            wrong_words = product_words_error(sql_to_run, question) if attempt_idx == 1 else ""
+            to_repair = "\n".join(filter(None, [not_whole, wrong_words]))
+            if attempt_idx == MAX_SQL_FIX_ATTEMPTS or (not_whole in asked_for and not wrong_words):
+                to_repair = ""
+            asked_for.append(not_whole)
+            ok, rows, cols, err = (False, [], [], to_repair) if to_repair else run_sql(executed_sql)
             if ok:
                 rows = convert_decimals(rows)
                 # dbg("ROW COUNT", f"{len(rows)} rows, cols = {cols}")
                 narrative, visualization, c_raw = _narrate(question, a_parts, sql_to_run, rows, cols)
+                narrative = "\n\n".join(filter(None, [narrative, product_filter.left_out(sql_to_run, question)]))
                 # dbg("ANSWER", narrative)
                 return done("success", narrative=narrative, visualization=visualization,
                             sql=sql_to_run, rows=rows, cols=cols, prompt_c_raw=c_raw)
@@ -1006,7 +1020,7 @@ def run(question: str) -> Dict[str, Any]:
             attempts.append({"sql": sql_to_run, "error": err})
             # dbg(f"SQL FAILED (attempt {attempt_idx})", err)
 
-            if is_transient_velodb_error(err):
+            if not to_repair and is_transient_velodb_error(err):
                 if attempt_idx == MAX_SQL_FIX_ATTEMPTS:
                     return done(
                         "sql_infrastructure_failure",
@@ -1022,7 +1036,7 @@ def run(question: str) -> Dict[str, Any]:
                     time.sleep(delay)
                 continue
 
-            local_repair = apply_known_velodb_compatibility_repairs(sql_to_run, err, question)
+            local_repair = sql_to_run if to_repair else apply_known_velodb_compatibility_repairs(sql_to_run, err, question)
             if local_repair != sql_to_run:
                 sql_to_run = local_repair
                 continue
@@ -1031,20 +1045,28 @@ def run(question: str) -> Dict[str, Any]:
                 return done("sql_execution_failure", narrative="SQL execution failed.",
                             sql=sql_to_run, error=err)
 
-            b_raw = call_gemini(
-                build_prompt_b(
-                    user_query=question,
-                    interpretation=a_parts.get("interpretation_summary", ""),
-                    plan=a_parts.get("sql_plan", ""),
-                    attempt_history=format_attempt_history(attempts[-3:]),
-                    latest_sql=sql_to_run,
-                    latest_error=err,
-                    attempt_index=attempt_idx,
-                ),
-                max_tokens=PROMPT_B_MAX_TOKENS,
-                temperature=0.0,
-            )
-            sql_to_run = enforce_static_velodb_sql_contract(parse_prompt_b_output(b_raw), question)
+            try:
+                b_raw = call_gemini(
+                    build_prompt_b(
+                        user_query=question,
+                        interpretation=a_parts.get("interpretation_summary", ""),
+                        plan=a_parts.get("sql_plan", ""),
+                        attempt_history=format_attempt_history(attempts[-3:]),
+                        latest_sql=sql_to_run,
+                        latest_error=err,
+                        attempt_index=attempt_idx,
+                    ),
+                    max_tokens=PROMPT_B_MAX_TOKENS,
+                    temperature=0.0,
+                )
+            except Exception as exc:
+                if not to_repair:
+                    raise
+                dbg("FILTER REPAIR FAILED, THE QUERY RUNS AS IT IS", f"{type(exc).__name__}: {exc}")
+                b_raw = ""
+            repaired = top_list(enforce_static_velodb_sql_contract(product_filter.filled(parse_prompt_b_output(b_raw), question), question))
+            if repaired or not to_repair:       # a query that could run is never replaced by nothing
+                sql_to_run = repaired
 
         return done("sql_execution_failure", narrative="SQL execution failed.",
                     sql=sql_to_run, error="No attempts were made")

@@ -804,16 +804,11 @@ def begin_session(old_session_memory: str = "", user_product_info: str = "",
             or {}
         )
 
-        # HS codes come from the HS layer above the routes, as a note for the master.
-        hs_note = HS.thinking_note(task.get("hs_scope"))
-        if hs_note:
-            execution_query = f"{execution_query}\n\n{hs_note}"
-            print("[HS LAYER · THINKING]", hs_note)
-
         final_raw = thinking_run(
             execution_query,
             sid,
             dependency_answers=dependency_answers,
+            scope=task.get("hs_scope"),
         )
         final = convert_result_for_user(final_raw, currency_ctx)
 

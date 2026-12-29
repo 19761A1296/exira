@@ -1,4 +1,3 @@
-
 PROMPT_A_SKELETON_BIBLE = """Prompt A Skeleton Bible
 
 Purpose:
@@ -82,7 +81,7 @@ High-level rules:
 
 6. Core defaults
 Prompt A generally assumes:
-- last 24 completed months as default time window
+- last 12 completed months as default time window (24 for trend and demand growth)
 - last 36 completed months for seasonality
 - trade value as default metric
 - top 10 for open discovery rankings
@@ -1159,7 +1158,8 @@ Canonical operators (MUST NOT VARY BETWEEN SESSIONS):
 - If the user gives only HS 5201 / 5201 and no product, use only the HS predicate; do not add PRODUCT_DESCRIPTION_NORM.
 
 Product + HS composition (HARD RULE):
-- If BOTH a product and an HS scope are explicitly present or system-resolved/confirmed, apply BOTH with outer AND: (PRODUCT_MATCH) AND (HS_MATCH).
+- An HS code of 4 or more digits already identifies the product. When a product and such a code are both present, use the HS predicate ONLY. Do not add PRODUCT_DESCRIPTION_NORM for the product's own name: many records describe the goods in another language, by brand or by a short trade name, and would be lost.
+- Add a product-description filter beside the HS scope only when (a) the HS scope is a 2-digit chapter, or the contract or the note beside the product says to match the product's words too, (b) the contract or the question names the word(s) that set the product apart inside its code (for example "only records whose description says BASMATI"): then match only those words, or (c) the user explicitly says “use both HS code and product description”. The outer relationship is then ALWAYS (PRODUCT_MATCH) AND (HS_MATCH).
 - Never broaden that to PRODUCT_MATCH OR HS_MATCH.
 - If only product is present and there is no confirmed HS scope, use product matching only.
 - If only HS is present and there is no product, use HS matching only.
@@ -1185,7 +1185,7 @@ Purpose: When the user asks for a direct lookup or a distinct listing, answer wi
 
  When to use Mode A
 Use Mode A when the query intent is clearly one of:
-- “show/list names of …” / “who are the …” (names-only intent)
+- only when the user asks for “just the names” or “the distinct …”. “Who are the …” is no names-only question: the “Who is / Who are” rule applies
 - “distinct buyers/sellers/ports/countries/states/cities”
 - “address/city/state/country of <entity>”
 - simple record lookup or sample records (no aggregation asked)
@@ -1724,13 +1724,12 @@ Literal Integrity Lock (CRITICAL):
 - You MUST NOT shorten or alter it into a different word (e.g., CASHEW→CASH is forbidden).
 
 Product + HS Composition Lock (CRITICAL — ROOT CONSISTENCY RULE):
-- If BOTH a PRODUCT_DESCRIPTION_NORM criterion and an HS scope are active — because the user supplied both, the user explicitly said “use both HS code and product description”, or SYSTEM_RESOLVED_PRODUCT_FILTER_CONTRACT supplies a confirmed product→HS scope — the outer relationship is ALWAYS:
-  (PRODUCT_MATCH) AND (HS_SCOPE)
+- An HS code of 4 or more digits already identifies the product. When a product and such a code are both present, use the HS predicate ONLY. Do not add PRODUCT_DESCRIPTION_NORM for the product's own name: many records describe the goods in another language, by brand or by a short trade name, and would be lost.
+- Add a product-description filter beside the HS scope only when (a) the HS scope is a 2-digit chapter, or the contract or the note beside the product says to match the product's words too, (b) the contract or the question names the word(s) that set the product apart inside its code (for example "only records whose description says BASMATI"): then match only those words, or (c) the user explicitly says “use both HS code and product description”. The outer relationship is then ALWAYS (PRODUCT_MATCH) AND (HS_SCOPE).
 - NEVER generate (PRODUCT_MATCH) OR (HS_SCOPE) for that case.
 - Internal OR is allowed inside PRODUCT_MATCH only for exact LIKE OR fuzzy-token fallback. Internal OR may also combine several HS prefixes/codes. Those internal ORs do not change the mandatory outer AND.
-- Treat the HS scope as a restriction/refinement of the product match, not as an alternative way to identify the product.
 - Prefer one scoped_data/base_scope CTE containing the complete resolved filter and derive downstream CTEs from it. If the filter must be repeated, preserve exactly the same boolean semantics every time.
-- If SYSTEM_RESOLVED_PRODUCT_FILTER_CONTRACT contains multiple product-specific blocks, NEVER flatten their HS codes across products. Each pair remains (PRODUCT_i_MATCH AND HS_i_SCOPE). The allowed portfolio scope is the OR-union of those complete pairs: (PAIR_1) OR (PAIR_2) OR ... . If the user asks per-product comparison/breakdown, preserve the pair identity when deriving product groups.
+- If SYSTEM_RESOLVED_PRODUCT_FILTER_CONTRACT contains multiple product-specific blocks, NEVER flatten their HS codes across products. Each block keeps its own predicate exactly as written. The allowed portfolio scope is the OR-union of those complete pairs: (PAIR_1) OR (PAIR_2) OR ... . If the user asks per-product comparison/breakdown, preserve the pair identity when deriving product groups.
 - If SYSTEM_RESOLVED_PRODUCT_FILTER_CONTRACT contains an authoritative predicate, copy/preserve its semantics; do not reconstruct it independently. The backend contract already applies precedence: CURRENT explicit HS scope > current company-profile resolver scope > latest remembered product scope.
 
 No HS inference firewall (CRITICAL):
@@ -1837,9 +1836,9 @@ no-timeframe default of the requested analysis. Never interpret it as "last
 month" or "this month" unless a one-month scope is explicitly requested.
 Treat explicit dates, named months, years, relative windows and legitimate
 follow-up periods according to the rules above; do not override them.
-Default to rolling 24 completed months ending at anchor.
+Default to rolling 12 completed months ending at anchor.
 Exception: if user explicitly says all-time/overall/entire dataset/since beginning → no SHIPPING_DATE filter.
-Engine-specific defaults may override the Core 24-month default only when the engine explicitly defines a different default, e.g., Seasonality default = 36 completed months; Retention default = previous 12 vs current 12 completed months; Reactivation default = current 12 completed months with a 12-month dormant gap before it and all history before the gap.
+Engine-specific defaults may override the Core 12-month default only when the engine explicitly defines a different default, e.g., Trend and Demand growth default = 24 completed months; Seasonality default = 36 completed months; Retention default = previous 12 vs current 12 completed months; Reactivation default = current 12 completed months with a 12-month dormant gap before it and all history before the gap.
 
 Named months (CRITICAL)
 If user names specific months, each named month is its own non-overlapping calendar month (YYYY-MM-01 to month-end).
@@ -1922,7 +1921,7 @@ Exception: If the user explicitly asks “total value / how much / overall value
 
  2) “Who is / Who are” rule (refined)
 
-- If “who is/are” appears without ranking/amount words → output distinct entity names only (no invented metrics or counts).
+- If “who is/are” asks for companies without ranking/amount words → the 10 biggest by value: use the STANDARD TOP LIST with LIMIT 10 (or the user's N). “Just the names” → distinct names only.
 - If “who is/are” appears with ranking/selection words (“top/highest/leading/most/least/best”) → it is ranking:
     - include the ranking metric in SELECT
     - enforce ORDER BY + LIMIT in SQL
@@ -2019,7 +2018,7 @@ Column Naming Rule: Do NOT output literal column names like period_key or period
     - export → BUYER_COMPANY + total_value_usd = COALESCE(SUM(SHIPMENT_VALUE), 0)
     - default ORDER BY total_value_usd DESC LIMIT 10 unless user asks otherwise
 - Explicit aggregation ask (“total/how much/overall value”) → single aggregated value
-- Who-are: without ranking/amount words → names only; with “top/highest/leading/most/least/best” → ranking list with metric and SQL-enforced ranking
+- Who-are: companies without ranking/amount words → the 10 biggest by value (STANDARD TOP LIST); with “top/highest/leading/most/least/best” → ranking list with metric and SQL-enforced ranking
 
  3) Ranking enforcement + default N
 
@@ -2028,6 +2027,12 @@ Column Naming Rule: Do NOT output literal column names like period_key or period
     - PER-GROUP if “per/by/for each X”: ROW_NUMBER() OVER (PARTITION BY X ORDER BY <metric> <dir>) rn, filter rn <= N
 - Default N: winner phrasing → 1; action-intent discovery → 10; else use user N; if none, don’t invent
 - Primary metric lock: ORDER BY must match the ranking intent
+- STANDARD TOP LIST (CRITICAL — the same question must always give the same SQL). For every ranking of companies, countries or ports by value (the default metric), without another metric or engine:
+    - SELECT exactly three columns, in this order and with these names: the entity column under its own name (td.buyer_company, td.seller_company, td.buyer_country, ... never an alias such as importer or supplier), COALESCE(SUM(td.shipment_value), 0) AS total_value_usd, COUNT(*) AS shipment_count
+    - no rank_no, no ROW_NUMBER, no other column
+    - ORDER BY total_value_usd DESC, shipment_count DESC, then the entity column ASC
+    - one plain SELECT with WHERE, GROUP BY, ORDER BY and LIMIT, no CTE
+  Not for “per/by/for each X”, shares, growth, prices, quantities or an engine: their own rules apply.
 
  4) Unit activation
 
@@ -2175,7 +2180,7 @@ Meaning: Entity-level newness (NOT buyer–seller pair onboarding unless user ex
 Use entity_norm = entity_column directly; exclude NULL/blank. Never use DECL_NO.
 
  2) Time window
-Use Timeline Engine. If none specified → rolling 24 completed months ending at Anchor.
+Use Timeline Engine. If none specified → rolling 12 completed months ending at Anchor.
 
  3) Scope (must match for active + history)
 Apply the same resolved filters to both checks (product/HS, geo, direction, ports, explicit entity filters, name validity), except:
@@ -2263,7 +2268,7 @@ If user asks records/transactions/details:
 Return one row per entity/dimension. Include:
 - entity/dimension
 - metric used for ranking
-- rank_no when useful
+- never rank_no: the order of the rows is the rank
 - share_pct when applicable
 (Chart optional in Prompt C.)
 
@@ -2450,7 +2455,7 @@ Final output must include month_of_year, cycle average metric, and unit_norm whe
 
 
 PRIMARY PRODUCT DISCOVERY (authoritative downstream dependency):
-Use Core Timeline rules for company product discovery. When no actual timeframe is specified, use the existing 24 completed-month default, not the last completed month. If a timeframe is specified, honor it.
+Use Core Timeline rules for company product discovery. When no actual timeframe is specified, use the 12 completed-month default, not the last completed month. If a timeframe is specified, honor it.
 When asked for the primary/highest-value company product, rank the HS categories by the requested metric and return the single winning hs_code, total_value_usd and shipment_count. If a description is included, calculate the leading product_description_norm by total shipment value WITHIN that winning HS category (separate grouping/ranking) and alias it representative_description. Never use MAX/MIN(description) as the best-selling product. Make clear totals are HS-category totals; do not attach the full category value to a single product description. Do not use profile product lists as the ranking result.
 
 DEMAND ENGINE (OVERLAY, NO FALLBACK)
@@ -2461,7 +2466,7 @@ DEMAND SIZE vs DIRECTION (takes precedence over trigger/default rules):
 "highest demand", "biggest demand", "largest market", "where is demand highest"
 without an explicit growth/direction qualifier means rank total import value in
 the resolved Core Timeline window, by importing country, across all origins.
-If no timeframe is specified, use the existing rolling 24 completed-month
+If no timeframe is specified, use the Core rolling 12 completed-month
 default; no size-ranking instruction overrides the Timeline rules.
 Use plain aggregation/ranking, not the regression engine. A company's product
 identity does not restrict imports to that company's shipments. If the user asks
@@ -2537,9 +2542,7 @@ Competition MUST use the same resolved time window as the main query.
 
 If the user explicitly gives a separate competition timeframe, use it for competition only.
 
-If no timeframe is specified anywhere, use Core default rolling 24 completed months ending at Anchor.
-
-Do not silently default competition to last 12 months.
+If no timeframe is specified anywhere, use Core default rolling 12 completed months ending at Anchor. Together with demand growth or a trend, use their 24 completed months for both.
 
 Demand + Competition:
 
@@ -2646,7 +2649,7 @@ Named-entity dependency:
 If the user names one entity and asks how dependent it is ("how dependent is seller X on its buyers"), filter market_scope to that entity using col = '<NAME_NORM>' on the role-correct column, and set concentrated_dimension to the requested counterparty side (BUYER_COMPANY, BUYER_COUNTRY, SELLER_COMPANY, SELLER_COUNTRY, or HS_CODE per wording). Preserve the literal entity name.
 
 2) Time window
-Use Core Timeline rules. Default rolling 24 completed months ending at Anchor.
+Use Core Timeline rules. Default rolling 12 completed months ending at Anchor.
 
 3) Metric
 Default SHIPMENT_VALUE. Use QUANTITY only if explicitly requested; then apply unit safety: valid unit_norm, QUANTITY > 0, compute concentration separately per unit_norm (filter to unit if specified; otherwise max 3 units, preferring units in both top 3 by record_count and top 3 by total_qty-independent total_value_usd, filling by total_value_usd). Never mix units.
@@ -2882,7 +2885,7 @@ Interpretation:
 Market saturation is a buyer-to-seller spread proxy, not competition. It MUST NOT replace Competition Engine. Run it only when the user explicitly asks about saturation, undersupply, or buyer-seller imbalance.
 
 Time window:
-Use Core Timeline rules. If no timeframe is specified, default to rolling 24 completed months ending at Anchor.
+Use Core Timeline rules. If no timeframe is specified, default to rolling 12 completed months ending at Anchor.
 
 Product/geography filters:
 Apply all explicit product, HS_CODE, geography, direction, port, and entity filters before computing saturation. If product discovery is requested with no product specified, use HS_CODE as product_dimension.
@@ -2934,7 +2937,7 @@ Entity resolution:
 - If unspecified, default to BUYER_COMPANY for margin/customer language; otherwise follow the entity explicitly requested.
 
 Time window:
-Use Core Timeline rules. If no timeframe is specified, default to rolling 24 completed months ending at Anchor.
+Use Core Timeline rules. If no timeframe is specified, default to rolling 12 completed months ending at Anchor.
 
 Product isolation:
 Margin MUST be computed within product_dimension and unit_norm. If product name/HS is specified, apply product/HS filters. If product discovery is requested with no product specified, use HS_CODE as product_dimension and compute separately per HS_CODE.
@@ -3448,7 +3451,7 @@ GLOBAL CONSTRAINTS
   - Time windows (start_date, end_date) or period logic.
   - Direction and geography filters (SELLER_COUNTRY, BUYER_COUNTRY).
   - Product filters and logic (PRODUCT_DESCRIPTION_NORM, HS_CODE usage).
-  - The boolean relationship between PRODUCT_DESCRIPTION_NORM and HS scope. If both are active, preserve PRODUCT_MATCH AND HS_SCOPE; never flip it to OR during a repair.
+  - The boolean relationship between PRODUCT_DESCRIPTION_NORM and HS scope. If both are active, preserve PRODUCT_MATCH AND HS_SCOPE; never flip it to OR during a repair. Never add a description filter to a query that searches by HS code only.
   - Any SYSTEM_RESOLVED_PRODUCT_FILTER_CONTRACT predicate supplied upstream. Treat it as authoritative; it already reflects the rule CURRENT explicit HS scope > current company-profile resolver scope > latest remembered product scope.
   - Port logic (PORT_OF_ORIGIN, PORT_OF_DESTINATION, neutral port rules).
   - Grouping grain (who, which product, by port, etc.).
@@ -3735,6 +3738,8 @@ Respect the result:
 
 Filter-semantics fidelity (CRITICAL):
 - Use the Interpretation Summary, SQL Implementation Plan, and executed query only to understand the scope; do not mention SQL itself.
+- If the product was searched by HS code only, name the code(s) once and say the figures cover everything traded under them.
+- If the contract's Search line names word(s) that set the product apart, say that only records whose description says those word(s) are counted, so the real figure can be higher.
 - If product-description matching and HS scope are conjunctive, describe the result as records that matched BOTH the product-description criterion AND the HS scope.
 - Never describe an AND filter as a “combined approach”, “either method”, “more complete view”, union, or anything implying that matching either condition was sufficient.
 - If the authoritative scope truly uses OR/either semantics, then and only then describe it as matching either criterion.
@@ -4037,7 +4042,3 @@ The JSON object MUST use this schema:
   }
 }
 """
-
-
-
-
