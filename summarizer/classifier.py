@@ -2,6 +2,8 @@
 import os, json, re, requests
 from dotenv import load_dotenv
 
+from web_sites import asks_for_a_duty
+
 load_dotenv()
 
 PROMPT_ROUTE = """You are a router. Decide where a user's question should go.
@@ -572,7 +574,7 @@ def classify_query(question: str, memory: dict) -> str:
     if not question:
         return "TRADE"
 
-    if _is_trade_concept_definition(question):
+    if _is_trade_concept_definition(question) or asks_for_a_duty(question):
         print(f"--- ROUTE WEB | {question[:]}")
         return "WEB"
 
@@ -706,10 +708,10 @@ def tag_flow(flow: dict, memory: dict) -> dict:
             else:
                 missing.append(q)
 
-        # Definition/explanation nodes about trade concepts are WEB by policy,
+        # Definition/explanation nodes about trade concepts, and questions that only ask for a duty, are WEB by policy,
         # regardless of what the batch model returned.
         for q in questions:
-            if _is_trade_concept_definition(q.get("text") or ""):
+            if _is_trade_concept_definition(q.get("text") or "") or asks_for_a_duty(q.get("text") or ""):
                 routes[q["id"]] = "WEB"
                 if q in missing:
                     missing.remove(q)

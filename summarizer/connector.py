@@ -52,8 +52,9 @@ WHAT EACH ROUTE DOES
     TRADE     trade() only. A failed/private trade-data query is NEVER silently
               substituted with a public-web answer.
     WEB       web() alone in a multi-node flow, because the grounding comes from
-              the TRADE nodes it depends on; in a single-node flow trade() runs
-              first and web() is appended, which is the existing behaviour
+              the TRADE nodes it depends on, and for a question that our records
+              can't help with (a duty, a rule, "What does CIF mean?"); any other
+              single-node flow runs trade() first and appends web()
 
 WHEN A NODE COMES BACK EMPTY
 
@@ -77,6 +78,8 @@ import requests
 from dotenv import load_dotenv
 
 from summarizer.question_flow_builder import dependants_of
+from web_answer import about, keep_note
+from web_sites import only_the_web
 
 load_dotenv()
 
@@ -87,6 +90,7 @@ COMBINE_MAX_TOKENS = int(os.getenv("CONNECTOR_COMBINE_MAX_TOKENS", "12000"))
 ANSWER_CHARS = int(os.getenv("CONNECTOR_ANSWER_CHARS", "3000"))
 CONNECTOR_RETRY_MAX_TOKENS = int(os.getenv("CONNECTOR_RETRY_MAX_TOKENS", "16000"))
 CONNECTOR_DEPENDENCY_HARD_LIMIT = int(os.getenv("CONNECTOR_DEPENDENCY_HARD_LIMIT", "50000"))
+NO_WEB_ANSWER = "The web search gave no answer just now. Please ask this part again in a minute."
 PRINT_CONNECTOR = (os.getenv("PRINT_CONNECTOR", "1") or "").strip() not in {"0", "false", "False", ""}
 
 
@@ -365,6 +369,9 @@ WEB SOURCES / URL PRIVACY (CRITICAL)
   display URLs, hyperlinks, domains, citation lists, source lists, reference lists,
   footnote links, or raw source labels from THE ANSWERS.
 - Do not add a Sources, References, Citations or Links section.
+- For a duty, a tariff or a rule, keep the name of the office and the date when THE ANSWERS give
+  them in words, for example "according to the US International Trade Commission (July 2026)".
+  Keep every rate exactly, with what it applies to.
 - If an upstream answer contains a URL or Markdown hyperlink, retain only the
   supported factual statement needed to answer the user; omit the link/source
   presentation itself.
@@ -1369,8 +1376,8 @@ class FlowRun:
 
             if outcome.get("hard_failure") or not outcome.get("text"):
                 self.failed.append(qid)
-                self.answers[qid] = (outcome.get("text") or
-                    "There was not enough trade evidence to answer this part.")
+                self.answers[qid] = (outcome.get("text") or (NO_WEB_ANSWER if node.get("route") == "WEB" else
+                    "There was not enough trade evidence to answer this part."))
                 _log(f"{qid} unavailable; independent branches will continue")
             else:
                 self._store_answer(qid, outcome["text"],
@@ -1487,13 +1494,15 @@ class FlowRun:
                 return {"text": (fn(question) if fn else "").strip(),
                         "pending": False, "needs_answer": False}
 
-            if route == "WEB" and self.multi:
-                # grounding comes from the TRADE nodes this one depends on
+            if route == "WEB" and (self.multi or only_the_web(question)):
+                # grounding comes from the TRADE nodes this one depends on. "What does CIF mean?" or a
+                # duty needs none, so the trade engine isn't started for it.
                 fn = self.handlers.get("web")
-                return {"text": (fn(question) if fn else "").strip(),
+                text = (fn(question) if fn else "").strip()
+                return {"text": about(text, question) if self.multi else text,
                         "pending": False, "needs_answer": False}
 
-            # TRADE, and a single-node WEB flow: the engine runs first.
+            # TRADE, and a single WEB question that our own records can help with: the engine runs first.
             #
             # The full node is now made available to the trade handler so the
             # new Trade Mini Connector can read node["trade_decision"].
@@ -1586,6 +1595,10 @@ class FlowRun:
     # ---- finishing ----------------------------------------------
 
     def _combine(self) -> str:
+        # The line about the rate comes from code, and no AI step may drop it.
+        return keep_note(self._combined(), [self.raw_answers.get(q) or self.answers.get(q) for q in self.queue])
+
+    def _combined(self) -> str:
         if not self.answers:
             return "Nothing came back for that. Try rephrasing it."
 

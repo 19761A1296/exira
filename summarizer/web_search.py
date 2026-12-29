@@ -7,14 +7,16 @@ sources out.
 
     result = web_search(query, memory)
     result["answer"]     -> str
-    result["citations"]  -> [str]
+    result["citations"]  -> [str], for the log only: the user never sees links
     result["error"]      -> str, empty when it worked
 
     as_context(result)   -> a text block to append under a trade answer
 
-The user's stored profile is passed in as background so suggestions fit their
-actual business, with an explicit instruction never to treat it as fact about
-the wider market.
+web_answer.py asks: a duty or a rule twice, official offices first.
+
+The search is an outside service, so it never gets the user's stored profile, which names
+their customers and suppliers. company_basics() tells it only the home country, what the
+company does, its products and the countries it trades with.
 
 .env
 ----
@@ -22,20 +24,20 @@ the wider market.
     OPENROUTER_MODEL_WEB=perplexity/sonar-pro     # optional
 """
 
-import json
 import os
 import re
 
-import requests
 from dotenv import load_dotenv
+
+from web_answer import ask
+from web_sites import countries_in, is_a_concept
 
 load_dotenv()
 
-URL = "https://openrouter.ai/api/v1/chat/completions"
 MODEL = os.getenv("OPENROUTER_MODEL_WEB", "perplexity/sonar-pro")
 MAX_TOKENS = int(os.getenv("WEB_MAX_TOKENS", "2000"))
-TIMEOUT = int(os.getenv("WEB_TIMEOUT", "120"))
-MAX_CITATIONS = int(os.getenv("WEB_MAX_CITATIONS", "6"))
+TIMEOUT = int(os.getenv("WEB_TIMEOUT", "30"))          # a search takes 2 to 5 seconds
+MAX_PRODUCTS = 12                                      # of each side, for the search
 PRINT_WEB = (os.getenv("PRINT_WEB", "1") or "").strip() not in {"0", "false", "False", ""}
 
 
@@ -43,27 +45,61 @@ _CONCEPT_MARKER_RE = re.compile(
     r'(?i)^\s*explain\s+the\s+trade/business\s+concept\s+["\']?([^"\'.!?]+)["\']?\s+in\s+plain\s+language[.!?]?\s*$'
 )
 
-_CONCEPT_DIRECT_RE = re.compile(
-    r"(?i)^\s*(?:(?:by\s+the\s+way|btw|okay|ok|so|well|generally|in\s+general)\s*[,\-:]?\s*)*"
-    r"(?:what\s+is|what's|define|explain|what\s+does\s+.+?\s+mean|meaning\s+of)\b"
-)
-
-
 def _is_concept_definition_query(query: str) -> bool:
     text = re.sub(r"\s+", " ", (query or "").strip())
-    if _CONCEPT_MARKER_RE.match(text):
-        return True
-    # Direct fallback is intentionally conservative: only short definition-like
-    # questions qualify. Scoped/current questions remain normal web research.
-    if not _CONCEPT_DIRECT_RE.match(text):
-        return False
-    if len(text.split()) > 12:
-        return False
-    scoped_markers = re.compile(
-        r"(?i)\b(?:current|latest|today|202\d|19\d\d|20\d\d|hs\s*\d|in\s+(?:india|usa|united\s+states|vietnam|china|europe|uk|uae)|"
-        r"of\s+[a-z0-9].+|for\s+[a-z0-9].+)\b"
-    )
-    return not bool(scoped_markers.search(text))
+    # Only short definition-like questions qualify. Scoped/current questions remain normal web research.
+    return bool(_CONCEPT_MARKER_RE.match(text)) or is_a_concept(text)
+
+
+# ───────────────────────── what the search may know about the user ─────────────────────────
+
+_ROLES_RE = re.compile(r"(?i)\b(manufactur|trad(?:er|ing (?:company|house|firm))|wholesal|distribut|retail|process(?:or|ing)|farm|grower)\w*")
+_ROLES = {"manufactur": "manufacturer", "trad": "trader", "wholesal": "wholesaler", "distribut": "distributor",
+          "retail": "retailer", "process": "processor", "farm": "farm", "grower": "grower"}
+_NO_SHIPMENTS_RE = re.compile(r"(?i)has no shipments in our shipment records yet")
+
+
+def _words(topic) -> str:
+    topic = topic if isinstance(topic, dict) else {}
+    return " ".join(str(x) for x in [topic.get("summary") or "", *(topic.get("details") or [])])
+
+
+def _products(text: str) -> list:
+    """The HS codes in a text with their official titles. Never the words around them: a customer can stand there."""
+    from hs_layer import hs_resolver
+    found = {}
+    for code in re.findall(r"(?<![\w.])\d{5,12}(?![\w.]*\w)", text):
+        code = ("0" + code if len(code) in (5, 7, 9) else code)[:6]
+        title = hs_resolver._HS_TITLES.get(code)
+        if title:
+            found[code] = f"HS {code} {title}"
+    return list(found.values())[:MAX_PRODUCTS]
+
+
+def company_basics(memory: dict) -> str:
+    """What the web search is told about the user's company: no name of the company, of a customer or of a supplier,
+    and nothing from the chats. "" when nothing is known."""
+    try:
+        from hs_layer import hs_resolver
+        card = hs_resolver._profile_obj((memory or {}).get("user_product_info"))
+        if not isinstance(card, dict):
+            return ""
+        topics = card.get("topics") if isinstance(card.get("topics"), dict) else {}
+        about = _words(card.get("profile")) + " " + _words(topics.get("trade_role"))
+        sells, buys = (_products(_words(topics.get(side))) for side in ("exports", "imports"))
+        if _NO_SHIPMENTS_RE.search(about):          # the sign-up with three answers: the products are in the user's own words
+            sells, buys = ([re.sub(r"(?i)^(?:sells|buys)\s+", "", text)] if text else []
+                           for text in ((topics.get(side) or {}).get("summary") for side in ("exports", "imports")))
+        roles = dict.fromkeys(next(name for start, name in _ROLES.items() if found.lower().startswith(start))
+                              for found in _ROLES_RE.findall(about))
+        lines = [("Home country", " ".join(countries_in(str(card.get("home_country") or ""))[:1])),
+                 ("Kind of company", ", ".join(roles)),
+                 ("Sells", "; ".join(sells)), ("Buys", "; ".join(buys)),
+                 ("Trades with", ", ".join(countries_in(_words(topics.get("markets")))))]
+        return "\n".join(f"{name}: {value}" for name, value in lines if value)
+    except Exception as exc:                        # the question is still answered, without the profile
+        print("web_search: no company basics:", type(exc).__name__, exc)
+        return ""
 
 
 CONCEPT_SYSTEM_PROMPT = """You explain trade and business-analysis concepts in plain language.
@@ -92,8 +128,8 @@ WHAT YOU ARE FOR
   manufacturing capabilities or trade infrastructure
 - transhipment routes, corridors, ports and logistics options
 - tariffs, duties, sanctions, regulations, certifications and compliance
-- market conditions, demand outlook, risks, disruptions, freight and prices
-- background on companies, buyers and suppliers
+- demand outlook, risks, disruptions, freight and commodity prices
+- background on a company: what it does, who owns it, its size
  
 ADJACENT PRODUCT DISCOVERY — IMPORTANT
  
@@ -200,9 +236,7 @@ def _payload(query: str, memory: dict) -> dict:
             ],
         }
 
-    profile = ""
-    if memory:
-        profile = json.dumps(memory, ensure_ascii=False, default=str)[:3000]
+    profile = company_basics(memory)
 
     user_content = (
         f"<user_profile>\n{profile or '(none)'}\n</user_profile>\n\n"
@@ -220,78 +254,25 @@ def _payload(query: str, memory: dict) -> dict:
     }
 
 
-def _extract_citations(payload: dict, choice: dict) -> list:
-    """Sonar returns sources in a few shapes depending on the route."""
-    seen, out = set(), []
-
-    def add(url):
-        url = str(url or "").strip()
-        if url and url not in seen:
-            seen.add(url)
-            out.append(url)
-
-    for block in (payload.get("citations"), choice.get("citations")):
-        if isinstance(block, list):
-            for item in block:
-                add(item if isinstance(item, str) else (item or {}).get("url"))
-
-    for block in (payload.get("search_results"), choice.get("search_results")):
-        if isinstance(block, list):
-            for item in block:
-                if isinstance(item, dict):
-                    add(item.get("url"))
-
-    annotations = (choice.get("message") or {}).get("annotations")
-    if isinstance(annotations, list):
-        for item in annotations:
-            cite = (item or {}).get("url_citation") or {}
-            add(cite.get("url"))
-
-    return out[:MAX_CITATIONS]
-
-
 def web_search(query: str, memory: dict = None) -> dict:
     """Ask sonar-pro. Never raises; check result['error']."""
     query = (query or "").strip()
     if not query:
         return {"answer": "", "citations": [], "error": "empty query"}
 
-    try:
-        r = requests.post(
-            URL,
-            headers={"Authorization": f"Bearer {os.environ['OPENROUTER_API_KEY']}"},
-            json=_payload(query, memory or {}),
-            timeout=TIMEOUT,
-        )
-        r.raise_for_status()
-        payload = r.json()
-
-        if payload.get("error"):
-            msg = payload["error"].get("message", "OpenRouter error")
-            print("web_search: API error:", msg)
-            return {"answer": "", "citations": [], "error": msg}
-
-        choice = payload["choices"][0]
-        answer = (choice["message"].get("content") or "").strip()
-        citations = _extract_citations(payload, choice)
-
-        if not answer:
-            finish = choice.get("finish_reason")
-            print(f"web_search: empty content, finish_reason = {finish}")
-            return {"answer": "", "citations": citations,
-                    "error": f"empty reply ({finish})"}
-
-        if PRINT_WEB:
-            print(f"\n--- WEB ({MODEL}) | {query[:70]}")
-            print(f"    {answer[:400]}")
-            if citations:
-                print(f"    sources: {len(citations)}")
-
-        return {"answer": answer, "citations": citations, "error": ""}
-
-    except Exception as exc:
-        print("web_search failed:", type(exc).__name__, exc)
-        return {"answer": "", "citations": [], "error": f"{type(exc).__name__}: {exc}"}
+    result = ask(
+        _payload(query, memory or {}),
+        query,
+        headers={"Authorization": f"Bearer {os.getenv('OPENROUTER_API_KEY', '')}"},
+        seconds=TIMEOUT,
+    )
+    if result["error"]:
+        print("web_search failed:", result["error"])
+    elif PRINT_WEB:
+        print(f"\n--- WEB ({MODEL}) | {query[:70]}")
+        print(f"    {result['answer'][:400]}")
+        print(f"    pages read: {len(result['citations'])}")
+    return result
 
 
 def as_context(result: dict, heading: str = "Additional context from the web") -> str:
@@ -299,10 +280,7 @@ def as_context(result: dict, heading: str = "Additional context from the web") -
     if not result or not result.get("answer"):
         return ""
 
-    block = f"{heading}:\n{result['answer']}"
-    if result.get("citations"):
-        block += "\n\nSources:\n" + "\n".join(f"- {u}" for u in result["citations"])
-    return block
+    return f"{heading}:\n{result['answer']}"
 
 
 # ───────────────────────── run directly ─────────────────────────

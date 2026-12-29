@@ -14,7 +14,8 @@ Unlike summarizer/web_search.py (advisory answers shown to the user), this tool
 asks for specific, sourced, dated facts and an honest "Not found".
 
 Standalone: imports nothing from summarizer/ or text2sql/. No user profile,
-no sessions, no caps; the thinking layer handles those.
+no sessions, no caps; the thinking layer handles those. web_answer.py asks: a duty
+or a rule twice, official offices first.
 
     from trade_decision.thinking.thinking_webtool import run
     out = run("Current EU import tariff on green coffee beans (HS 0901 11)")
@@ -41,7 +42,7 @@ Test from the project root:
     THINKING_WEB_SCOPE_MODEL   optional, falls back to OPENROUTER_MODEL_ANALYZER, then
                                OPENROUTER_MODEL, then openai/gpt-4o-mini
     THINKING_WEB_MAX_TOKENS    default 1500
-    THINKING_WEB_TIMEOUT       default 120 seconds
+    THINKING_WEB_TIMEOUT       default 30 seconds
     THINKING_WEB_MAX_CITATIONS default 8
     DEBUG_THINKING_WEB         default 1 (prints the answer while running)
 """
@@ -51,20 +52,21 @@ import json
 import os
 import time
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict
 
 import requests
 from dotenv import load_dotenv
 
+from web_answer import URL, about, ask
+
 PROJECT_ROOT = Path(__file__).resolve().parents[2]   # trade_decision/thinking -> project root
 load_dotenv(PROJECT_ROOT / ".env")
 
-URL = "https://openrouter.ai/api/v1/chat/completions"
 MODEL = (os.getenv("OPENROUTER_MODEL_WEB") or  "perplexity/sonar-pro").strip()
 SCOPE_MODEL = (os.getenv("OPENROUTER_MODEL") or "openai/gpt-4o-mini").strip()
 SCOPE_TIMEOUT = 30
 MAX_TOKENS = int(os.getenv("THINKING_WEB_MAX_TOKENS", "1500"))
-TIMEOUT = int(os.getenv("THINKING_WEB_TIMEOUT", "120"))
+TIMEOUT = int(os.getenv("THINKING_WEB_TIMEOUT", "30"))
 MAX_CITATIONS = int(os.getenv("THINKING_WEB_MAX_CITATIONS", "8"))
 DEBUG = (os.getenv("DEBUG_THINKING_WEB", "1") or "").strip() not in {"0", "false", "False", ""}
 
@@ -86,7 +88,7 @@ its own shipment database, and it will combine your answer with database results
 
 WHAT YOU ARE ASKED FOR
 - tariffs, duties, trade agreements, sanctions, quotas, regulations, certifications
-- market and macro figures: market size, production, consumption, prices, GDP, population
+- macro figures: production, consumption, GDP, population
 - commodity and freight prices, exchange rates
 - company background: what a company does, where it operates, ownership, size
 - events and disruptions affecting trade: policy changes, port issues, crises
@@ -108,7 +110,7 @@ HOW TO ANSWER
 - Give specific values with units, currency, geography and the period or date they refer to.
 - When figures differ between sources, give the range and say which source says what.
 - Prefer official and primary sources (governments, customs, WTO, World Bank, IMF, FAO,
-  UN Comtrade, company filings) and recent data. Say which year the latest figure is from.
+  company filings) and recent data. Say which year the latest figure is from.
 - If the information cannot be found, or only partly, say so plainly: "Not found: ...".
   Never fill a gap with an estimate unless the question asks for one, and label any
   estimate as an estimate.
@@ -173,11 +175,11 @@ def _in_scope(question: str, api_key: str) -> bool:
     SCOPE rule is still the fallback."""
     try:
         r = requests.post(URL, headers={"Authorization": f"Bearer {api_key}"}, timeout=SCOPE_TIMEOUT,
-                          json={"model": SCOPE_MODEL, "temperature": 0, "max_tokens": 5,
-                                "messages": [
-                                    {"role": "system", "content": SCOPE_SYSTEM_PROMPT},
-                                    {"role": "user", "content": f"<question>{question}</question>"},
-                                ]})
+                         json={"model": SCOPE_MODEL, "temperature": 0, "max_tokens": 5,
+                               "messages": [
+                                   {"role": "system", "content": SCOPE_SYSTEM_PROMPT},
+                                   {"role": "user", "content": f"<question>{question}</question>"},
+                               ]})
         choice = (r.json().get("choices") or [{}])[0]
         verdict = ((choice.get("message") or {}).get("content") or "").strip()
     except Exception as exc:
@@ -185,35 +187,6 @@ def _in_scope(question: str, api_key: str) -> bool:
         return True
     # _dbg("SCOPE", verdict or "(empty)")
     return not verdict.upper().startswith("OUT")
-
-
-def _extract_citations(payload: Dict[str, Any], choice: Dict[str, Any]) -> List[str]:
-    """Sonar returns sources in different shapes depending on the route."""
-    seen, out = set(), []
-
-    def add(url):
-        url = str(url or "").strip()
-        if url and url not in seen:
-            seen.add(url)
-            out.append(url)
-
-    for block in (payload.get("citations"), choice.get("citations")):
-        if isinstance(block, list):
-            for item in block:
-                add(item if isinstance(item, str) else (item or {}).get("url"))
-
-    for block in (payload.get("search_results"), choice.get("search_results")):
-        if isinstance(block, list):
-            for item in block:
-                if isinstance(item, dict):
-                    add(item.get("url"))
-
-    annotations = (choice.get("message") or {}).get("annotations")
-    if isinstance(annotations, list):
-        for item in annotations:
-            add(((item or {}).get("url_citation") or {}).get("url"))
-
-    return out[:MAX_CITATIONS]
 
 
 def run(question: str) -> Dict[str, Any]:
@@ -241,25 +214,11 @@ def run(question: str) -> Dict[str, Any]:
             # _dbg("OUT OF SCOPE", question)
             return done(stage=STAGE_OUT_OF_SCOPE, answer=OUT_OF_SCOPE_MESSAGE, model=SCOPE_MODEL)
 
-        r = requests.post(URL, headers={"Authorization": f"Bearer {api_key}"},
-                          json=_payload(question), timeout=TIMEOUT)
-        try:
-            payload = r.json()
-        except ValueError:
-            return done(error=f"non-JSON response ({r.status_code}): {r.text[:300]}")
-
-        if payload.get("error"):
-            return done(error=str(payload["error"].get("message", "OpenRouter error")))
-        if r.status_code >= 400:
-            return done(error=f"HTTP {r.status_code}")
-
-        choice = (payload.get("choices") or [{}])[0]
-        answer = ((choice.get("message") or {}).get("content") or "").strip()
-        citations = _extract_citations(payload, choice)
-
+        found = ask(_payload(question), question, {"Authorization": f"Bearer {api_key}"}, TIMEOUT)
+        answer, citations = found["answer"], found["citations"][:MAX_CITATIONS]
         if not answer:
-            return done(stage=STAGE_NO_ANSWER, citations=citations,
-                        error=f"empty reply ({choice.get('finish_reason')})")
+            stage = STAGE_NO_ANSWER if found["error"].startswith("empty reply") else STAGE_FAILURE
+            return done(stage=stage, citations=citations, error=found["error"])
 
         if answer.upper().startswith(OUT_OF_SCOPE_MARKER):
             # _dbg("OUT OF SCOPE", question)
@@ -267,7 +226,7 @@ def run(question: str) -> Dict[str, Any]:
 
         # _dbg("ANSWER", answer)
         # _dbg("SOURCES", "\n".join(citations) or "(none)")
-        return done(stage=STAGE_SUCCESS, answer=answer, citations=citations)
+        return done(stage=STAGE_SUCCESS, answer=about(answer, question), citations=citations)
 
     except Exception as exc:
         return done(error=f"{type(exc).__name__}: {exc}")

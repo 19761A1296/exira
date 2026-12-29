@@ -26,6 +26,7 @@ import os
 from typing import Any, Dict, List
 
 from trade_decision.thinking.text2sql_thinking.text2sql_thinking_tool import call_gemini, dbg, extract_json_object
+from web_answer import keep_note
 
 CONNECTOR_MAX_TOKENS = int(os.getenv("THINK_CONNECTOR_MAX_TOKENS", "8000"))
 CONNECTOR_ROWS_PER_STEP = int(os.getenv("THINK_CONNECTOR_ROWS_PER_STEP", "20"))
@@ -69,7 +70,7 @@ def _trim_rows(rows: List[Dict[str, Any]], limit: int) -> List[Dict[str, Any]]:
 
 
 def format_step(step: Dict[str, Any], rows_limit: int) -> str:
-    """One step result as text: sub-question, tool, status, response, top rows, sources."""
+    """One step result as text: sub-question, tool, status, response, top rows."""
     lines = [
         f"STEP {step['n']}",
         f"Sub-question: {step['sub_question']}",
@@ -86,8 +87,6 @@ def format_step(step: Dict[str, Any], rows_limit: int) -> str:
         lines.append(f"Rows: {len(rows)} total, top {shown} shown; columns: {', '.join(step.get('cols') or [])}")
         for row in _trim_rows(rows, rows_limit):
             lines.append(json.dumps(row, ensure_ascii=False, default=str))
-    if step.get("citations"):
-        lines.append("Sources: " + ", ".join(step["citations"]))
     return "\n".join(lines)
 
 
@@ -145,7 +144,8 @@ HOW TO WRITE THE ANSWER
 - Use only facts, numbers and names that appear in the step results or EARLIER RESULTS.
   Never invent or estimate numbers. Keep units, currency and periods exactly as given.
 - Facts from text2sql or comtrade: present them as "as per our trade records".
-  Facts from the web: say they are from public sources.
+  Facts from the web: name the office or publication and the date, as the step result does.
+  Never write a link or a web address.
 - Combine the steps into one coherent answer; show how the numbers relate when that
   answers the question (for example share, comparison, concentration).
 - If something needed could not be found (a step failed, returned no data, or was out of
@@ -246,6 +246,8 @@ def connect(query: str, context: Dict[str, Any], steps: List[Dict[str, Any]],
     except Exception as exc:
         text, charts = _fallback_text(steps), []
         error = f"connector fallback ({type(exc).__name__}: {exc})"
+
+    text = keep_note(text, [s.get("response") for s in steps if s["tool"] == "web"])      # "About the rate: ..."
 
     dbg("THINK_CONNECTOR", f"{text}\ncharts from steps: {[c['step'] for c in charts]}")
     return {"text": text, "charts": charts, "sources": sources, "error": error}
