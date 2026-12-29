@@ -75,7 +75,8 @@ from summarizer.connector import FlowRun
 from summarizer.analyzer import resolve_query
 from summarizer.web_search import web_search, as_context
 from summarizer.memory_answer import answer_from_memory
-from summarizer.user_summary import build_user_summary
+from summarizer.user_summary import build_user_summary, shipments_not_read_card
+from summarizer import three_answers
 from summarizer.user_summary_aggregate import aggregate
 from summarizer.clarify import options_from, answers_question, rejection_message
 from summarizer.answer_recall import summarise_answers, capture, preview
@@ -867,6 +868,17 @@ def init_state(d=None):
         ""
     )
 
+    # why the "failed" step is shown, and what the "read_failed" step tries again
+    d.setdefault(
+        "onb_failure",
+        ""
+    )
+
+    d.setdefault(
+        "onb_retry",
+        {}
+    )
+
 
 init_state()
 
@@ -938,6 +950,8 @@ def onb_reset_for_retry():
     S.onb_scrape_attempt = 0
     S.onb_country = ""
     S.onb_hs2 = ""
+    S.onb_failure = ""
+    S.onb_retry = {}
 
 
 def onb_lookup(
@@ -1016,12 +1030,14 @@ def onb_scrape(urls: str) -> dict:
 
 def onb_build_profile(
     company_name: str,
-    scraped_info: str
+    scraped_info: str,
+    without_shipments: bool = False
 ):
+    """without_shipments: reading them failed, and the user goes on without them."""
 
     data = []
 
-    if company_name:
+    if company_name and not without_shipments:
 
         try:
 
@@ -1062,9 +1078,12 @@ def onb_build_profile(
 
         except Exception as exc:
 
-            st.warning(
-                f"Snowflake query failed: {exc}"
-            )
+            # Nothing is saved now: a profile made here would say "no shipments", which we don't know.
+            # The real error stays in the log, because it can name the database server.
+            print(f"[ONBOARDING] reading the shipments failed: {type(exc).__name__}: {exc}")
+            S.onb_retry = {"company_name": company_name, "scraped_info": scraped_info}
+            S.onb_step = "read_failed"
+            return
 
     if scraped_info:
 
@@ -1086,10 +1105,15 @@ def onb_build_profile(
 
     try:
 
-        summary = build_user_summary(
-            company_name,
-            data
-        )
+        # with nothing to read, the AI would write "no shipments", which we don't know
+        if data or not without_shipments:
+            summary = build_user_summary(
+                company_name,
+                data
+            )
+
+        if without_shipments:
+            summary = shipments_not_read_card(company_name, summary or None)
 
     except Exception as exc:
 
@@ -1102,8 +1126,16 @@ def onb_build_profile(
         tag="ui-onboarding"
     )
 
+    onb_save_company(
+        (company_name or S.onb_text or "Company").strip(),
+        summary
+    )
+
+
+def onb_save_company(name: str, summary) -> bool:
+    """Save the new company with its profile and go on to its sessions. False when it could not be added."""
+
     # the profile belongs to a company now, not to the user
-    name = (company_name or S.onb_text or "Company").strip()
     cid = db.create_company(
         S.userid,
         company_name=name,
@@ -1116,7 +1148,7 @@ def onb_build_profile(
             "That company could not be added — your company limit is reached, "
             "or a company with that name already exists."
         )
-        return
+        return False
 
     S.company_id = cid
     S.company_name = name
@@ -1126,13 +1158,47 @@ def onb_build_profile(
 
     # a brand new company has no sessions, so pick or create one next
     S.stage = "session_picker"
+    return True
 
 
 def onb_fail_or_retry(
     reason: str
 ):
+    """Go to the "failed" step. It is a step of its own, because buttons that are drawn inside the click of
+    another button are gone at the next run, so "Try again" did nothing."""
 
-    st.warning(reason)
+    S.onb_failure = reason
+    S.onb_step = "failed"
+
+    if S.onb_attempt >= MAX_ATTEMPTS:
+        update_report(S.report, source=None)
+        log_report(S.report, tag="exhausted")
+
+    st.rerun()
+
+
+# =========================================================
+# NOTHING FOUND: TRY AGAIN, OR THREE SHORT ANSWERS
+# =========================================================
+
+def step_failed():
+
+    st.warning(S.onb_failure)
+
+    st.info(
+        "You can also start without shipments and without a website. "
+        "Just answer three short questions."
+    )
+
+    if st.button(
+        "Answer 3 short questions",
+        type="primary",
+        key="onb_three_failed"
+    ):
+        S.onb_step = "three_answers"
+        st.rerun()
+
+    st.divider()
 
     if (
         S.onb_attempt
@@ -1142,16 +1208,6 @@ def onb_fail_or_retry(
         st.error(
             f"Max attempts "
             f"({MAX_ATTEMPTS}) reached."
-        )
-
-        update_report(
-            S.report,
-            source=None
-        )
-
-        log_report(
-            S.report,
-            tag="exhausted"
         )
 
         if st.button(
@@ -1182,8 +1238,7 @@ def onb_fail_or_retry(
     ).strip()
 
     if st.button(
-        "Try again",
-        type="primary"
+        "Try again"
     ):
 
         if extra:
@@ -1199,6 +1254,119 @@ def onb_fail_or_retry(
 
         S.onb_step = "input"
 
+        st.rerun()
+
+
+def onb_offer_three_answers():
+    """The way out for a company without shipments and without a website."""
+
+    st.divider()
+    st.caption("No shipments and no website yet?")
+
+    if st.button(
+        "Answer 3 short questions instead",
+        key="onb_three"
+    ):
+        S.onb_step = "three_answers"
+        st.rerun()
+
+
+def step_three_answers():
+
+    st.subheader(
+        "Three short questions"
+    )
+
+    st.caption(
+        "Your profile is made from your answers. "
+        "You can ask your questions right after."
+    )
+
+    typed = " ".join((S.onb_company or S.onb_scraped_name or S.onb_text or "").split())
+
+    with st.form("onb_three_form"):
+        company = st.text_input(
+            "Company name",
+            # a long text in step 1 was a description, not a name
+            value=typed if len(typed) <= 80 else ""
+        )
+        products = st.text_input(
+            f"1. {three_answers.QUESTIONS['products']}",
+            placeholder="For example: cashew kernels and black pepper"
+        )
+        role = st.radio(
+            f"2. {three_answers.QUESTIONS['role']}",
+            three_answers.ROLES,
+            index=None,
+            horizontal=True
+        )
+        countries = st.text_input(
+            f"3. {three_answers.QUESTIONS['countries']}"
+        )
+        sent = st.form_submit_button(
+            "Create my profile",
+            type="primary"
+        )
+
+    if st.button("← Back", key="onb_three_back"):
+        onb_reset_for_retry()
+        S.onb_step = "input"
+        st.rerun()
+
+    if not sent:
+        return
+
+    try:
+        answers = three_answers.checked(company, products, role, countries)
+    except ValueError as exc:
+        st.error(str(exc))
+        return
+
+    if S.report is None:
+        S.report = init_report()
+
+    update_report(
+        S.report,
+        company_name=answers["company"],
+        company_found_in_db=False,
+        three_answers=answers,
+        source="three_answers"
+    )
+
+    if onb_save_company(answers["company"], three_answers.card(answers)):
+        log_report(S.report, tag="ui-onboarding")
+        st.rerun()
+
+
+# =========================================================
+# THE SHIPMENTS COULD NOT BE READ
+# =========================================================
+
+def step_read_failed():
+
+    st.warning(
+        f"I could not read the shipments of {S.onb_retry.get('company_name') or 'this company'} just now. "
+        "This doesn't mean that there are none."
+    )
+
+    again, go_on = st.columns(2)
+
+    if again.button(
+        "Try again",
+        type="primary",
+        use_container_width=True,
+        key="onb_read_again"
+    ):
+        with st.spinner("Reading the shipments ..."):
+            onb_build_profile(**S.onb_retry)
+        st.rerun()
+
+    if go_on.button(
+        "Continue without shipments",
+        use_container_width=True,
+        key="onb_read_skip"
+    ):
+        onb_build_profile(**S.onb_retry, without_shipments=True)
         st.rerun()
 
 
@@ -1254,10 +1422,14 @@ def step_input():
         height=80
     ).strip()
 
-    if not st.button(
+    go_on = st.button(
         "Continue",
         type="primary"
-    ):
+    )
+
+    onb_offer_three_answers()
+
+    if not go_on:
         return
 
     if not text and not urls:
@@ -1597,6 +1769,9 @@ def step_ask_urls():
                 "No company and no links, "
                 "so nothing to work with."
             )
+
+    if not S.onb_company:
+        onb_offer_three_answers()
 
 
 # =========================================================
@@ -2027,6 +2202,15 @@ ONB_STEPS = {
 
     "pick_url":
         step_pick_url,
+
+    "failed":
+        step_failed,
+
+    "three_answers":
+        step_three_answers,
+
+    "read_failed":
+        step_read_failed,
 }
 
 

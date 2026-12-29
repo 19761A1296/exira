@@ -26,6 +26,11 @@ SELECTED_COLUMNS = [
 ]
 SELECTED_COLUMNS_STR = ", ".join(SELECTED_COLUMNS)
 
+# How much of a company's trade is read to build its profile: the newest shipments.
+PROFILE_MONTHS        = int(os.getenv("PROFILE_MONTHS", "36") or "36")
+PROFILE_MAX_ROWS      = int(os.getenv("PROFILE_MAX_ROWS", "20000") or "20000")
+PROFILE_QUERY_SECONDS = int(os.getenv("PROFILE_QUERY_SECONDS", "180") or "180")
+
 
 def _get_conn():
     # VeloDB (Apache Doris) speaks the MySQL protocol
@@ -80,25 +85,72 @@ def companies_list(company_name, limit=500, country=None, hs2=None):
 
     return [r[0] for r in rows]
 
-def build_query(company_name=""):
+_THIS_COMPANY = f"({COL_S_COMPANY} = %(company)s OR {COL_B_COMPANY} = %(company)s)"
 
+
+def build_query(company_name="", since=None):
+    """(sql, params) for run_query. The name travels as a parameter and never inside the SQL text,
+    so a name with a quote in it (MACY'S) works, and typed SQL is only ever a name.
+    since: first day to read. run_query fills it in."""
     company = (company_name or "").strip()
+    if not company:
+        # without a name this would read the whole trade table
+        raise ValueError("A company name is needed to read its shipments.")
 
-    sql = f"SELECT {SELECTED_COLUMNS_STR} FROM {TABLE_NAME}"
+    params = {"company": company}
+    start = ""
+    if since:
+        params["since"] = since
+        start = " AND SHIPPING_DATE >= %(since)s"
 
-    if company:
-        sql += (
-            f" WHERE ({COL_S_COMPANY} = '{company}')"
-            f" OR ({COL_B_COMPANY} = '{company}')"
+    sql = (
+        f"SELECT {SELECTED_COLUMNS_STR} FROM {TABLE_NAME}"
+        f" WHERE {_THIS_COMPANY}{start}"
+        f" LIMIT {PROFILE_MAX_ROWS}"
+    )
+    return sql, params
+
+
+def _newest_months_start(company):
+    """First day of the newest months that together hold PROFILE_MAX_ROWS shipments. None when there are none.
+    Counting per month is quick. Reading or sorting every shipment of a big company is not."""
+    recent = f" AND SHIPPING_DATE >= DATE_SUB(CURDATE(), INTERVAL {PROFILE_MONTHS} MONTH)"
+    for period in (recent, ""):
+        # second round without a start date: a company that traded earlier still gets its profile
+        months = _read(
+            f"SELECT DATE_FORMAT(SHIPPING_DATE, '%%Y-%%m-01') AS FIRST_DAY, COUNT(*) AS SHIPMENTS"
+            f" FROM {TABLE_NAME} WHERE {_THIS_COMPANY}{period}"
+            f" GROUP BY FIRST_DAY ORDER BY FIRST_DAY DESC",
+            {"company": company},
         )
+        months = months[months["FIRST_DAY"].notna()]
+        if not months.empty:
+            enough = months["SHIPMENTS"].astype(int).cumsum() >= PROFILE_MAX_ROWS
+            return months["FIRST_DAY"].iloc[int(enough.values.argmax()) if enough.any() else -1]
+    return None
 
-    return sql
 
 def run_query(query):
+    """query: the (sql, params) of build_query, or plain SQL text."""
+    if not isinstance(query, tuple):
+        return _read(query)
+
+    sql, params = query
+    if "since" not in params:
+        since = _newest_months_start(params["company"])
+        if since is None:
+            return pd.DataFrame(columns=SELECTED_COLUMNS)
+        sql, params = build_query(params["company"], since)
+    return _read(sql, params)
+
+
+def _read(sql, params=None):
     conn = _get_conn()
     try:
         with conn.cursor() as cur:
-            cur.execute(query)
+            # the server stops a query that takes too long, instead of letting the user wait for ever
+            cur.execute(f"SET query_timeout = {PROFILE_QUERY_SECONDS}")
+            cur.execute(sql, params)
 
             rows = cur.fetchall()
             columns = [desc[0] for desc in cur.description]
@@ -108,14 +160,13 @@ def run_query(query):
         conn.close()
 
 
-
 if __name__ == "__main__":
 
     # q = "AB"
     # result = companies_list(q, limit=10)
     # print(f"Companies matching '{q}':", result)
 
-    query = build_query("SHAHI EXPORTS PVT LTD")
+    query = build_query("EXAMPLE EXPORTS PVT LTD")
     print("QUERY:", query)
     # query = f"SELECT {SELECTED_COLUMNS_STR} FROM {TABLE_NAME} LIMIT 100"
     df = run_query(query)

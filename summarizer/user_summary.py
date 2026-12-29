@@ -96,6 +96,20 @@ def _call_llm(prompt, user_content, temperature=0.2, timeout=120):
     return choice["message"].get("content")
 
 
+SHIPMENTS_NOT_READ = (
+    "The shipment records of this company could not be read when this profile was made, "
+    "so it is not known here whether the company has shipments or what they are."
+)
+
+
+def shipments_not_read_card(company_name, card=None):
+    """The card when reading the shipments failed. It must never say that there are no shipments.
+    card: the card made from the website, if there is one."""
+    card = card or {**EMPTY_CARD, "company_name": (company_name or "").strip()}
+    website = ((card.get("profile") or {}).get("summary") or "").strip()
+    return {**card, "profile": {"summary": f"{website} {SHIPMENTS_NOT_READ}".strip()}}
+
+
 def build_user_summary(company_name, data=None):
     """company_name: str.
     data: list holding the facts block and/or scraped text. Both optional.
